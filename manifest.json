@@ -1,11 +1,11 @@
 {
-	"name": "LiquidMusic",
-	"description": "Frosted glass, a floating player and an accent colour taken from the song's artwork. Inspired by iOS 27 and Apple Music.",
+	"name": "LiquidMusicCanvas",
+	"description": "LiquidMusic with Spotify Canvas and Motion Artwork video backgrounds, frosted glass, a floating player and an accent colour taken from the song's artwork.",
 	"preview": "screenshots/home-dark.webp",
 	"readme": "README.md",
 	"usercss": "user.css",
 	"schemes": "color.ini",
-	"include": ["https://raw.githubusercontent.com/fraustiz/LiquidMusic/main/theme.js"],
+	"include": ["theme.js"],
 	"authors": [{ "name": "fraustiz", "url": "https://github.com/fraustiz" }],
-	"tags": ["dark", "light", "glass", "dynamic colours", "apple"]
+	"tags": ["dark", "light", "glass", "dynamic colours", "apple", "canvas"]
 }

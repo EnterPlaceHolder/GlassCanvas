@@ -192,7 +192,6 @@ body {
 	transition:
 		opacity 600ms ease,
 		transform 600ms var(--lm-spring);
-	will-change: opacity, transform;
 }
 .lm-backdrop-layer.is-visible {
 	opacity: 1;
@@ -270,11 +269,11 @@ html[data-lm-theme="light"] .Root__right-sidebar aside.spicy-dynamic-bg-in-this 
 	color: #fff;
 }
 
-/* Thick glass — large side panels */
+/* Thick glass — large side panels (sit directly over already-blurred #lm-backdrop; skipping redundant backdrop-filter
+   saves HiDPI blur render targets in gpu-process while keeping the exact same tint, border, and floating-glass look) */
 .Root__nav-bar,
 .Root__right-sidebar-peek {
 	background: var(--lm-glass-thick-bg) !important;
-	backdrop-filter: blur(40px) saturate(180%);
 	box-shadow: inset 0 0 0 var(--lm-edge-w) var(--lm-glass-edge);
 }
 
@@ -1882,7 +1881,8 @@ html[data-cinema-npv-postEnter][data-lm-lyrics-view]:not([data-right-sidebar-ope
 		--lm-glass-edge: var(--lm-separator);
 	}
 	.lm-backdrop-layer,
-	.lm-backdrop-canvas {
+	.lm-backdrop-canvas,
+	.lm-backdrop-video-wrap {
 		display: none !important;
 	}
 	:is(.Root__nav-bar, .Root__right-sidebar-peek, .main-nowPlayingBar-container, .main-globalNav-historyButtons, .main-globalNav-link-icon, .custom-navlinks-scrollable_container, .main-globalNav-searchInputContainer, .main-globalNav-contentRight > .main-actionButtons:not(.main-globalNav-contentRight), .main-globalNav-contentRight .spicetify-topbar-button, [data-testid="user-widget-link"], [data-tippy-root], .main-topBar-background, .main-card-PlayButtonContainer [class*="button-primary__inner"], [class*="-legacy-tooltip"], [class*="-tooltip "], [class$="-tooltip"], .notistack-Snackbar [class*="legacy-box--elevated"]) {
@@ -2341,4 +2341,246 @@ html[data-cinema-npv-postEnter][data-lm-lyrics-view]:not([data-right-sidebar-ope
 	:root[data-lm-panels="liquid"][data-lm-theme="light"] [data-testid="control-button-playpause"]:is(:hover, :focus-visible) [class*="button-primary__inner"] {
 		background-color: rgba(255, 255, 255, 0.85) !important;
 	}
+}
+
+/* 13 · Canvas & Motion Artwork background — native video layer & sliders ---- */
+
+#lm-backdrop {
+	contain: strict;
+}
+.lm-backdrop-video-wrap {
+	position: absolute;
+	inset: 0;
+	overflow: hidden;
+	opacity: 0;
+	transition: opacity 600ms ease;
+	pointer-events: none;
+}
+#lm-backdrop.lm-canvas-active:not(.lm-canvas-spicy-hidden) .lm-backdrop-video-wrap {
+	opacity: 1;
+}
+#lm-backdrop.lm-canvas-active:not(.lm-canvas-spicy-hidden) .lm-backdrop-layer {
+	display: none;
+}
+#lm-backdrop.lm-canvas-spicy-hidden .lm-backdrop-video-wrap {
+	display: none !important;
+}
+/* In dark mode .lm-backdrop-video-dim controls the darkening directly, so the base scrim steps aside like Kawarp */
+html:not([data-lm-theme="light"]) #lm-backdrop.lm-canvas-active:not(.lm-canvas-spicy-hidden)::after {
+	display: none;
+}
+.lm-backdrop-video {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	object-position: center;
+	transform: scale(calc(1 + var(--lm-canvas-blur-num, 20) * 0.006));
+	filter: blur(var(--lm-canvas-blur, 20px)) saturate(1.18);
+	opacity: 0;
+	transition: opacity 600ms ease;
+}
+/* Downscaled blur tiers: blur on a 12.5% / 25% / 50% element box BEFORE GPU upscaling cuts blur pixel count by up to
+   64x and blur kernel radius by up to 8x on high-res (2560x1600) displays with an identical on-screen blur radius. */
+html[data-lm-canvas-tier="ultra"] .lm-backdrop-video {
+	inset: 43.75% auto auto 43.75%;
+	width: 12.5%;
+	height: 12.5%;
+	transform: scale(calc(8 * (1 + var(--lm-canvas-blur-num, 20) * 0.006)));
+	filter: blur(calc(var(--lm-canvas-blur, 20px) * 0.125)) saturate(1.18);
+}
+html[data-lm-canvas-tier="high"] .lm-backdrop-video {
+	inset: 37.5% auto auto 37.5%;
+	width: 25%;
+	height: 25%;
+	transform: scale(calc(4 * (1 + var(--lm-canvas-blur-num, 20) * 0.006)));
+	filter: blur(calc(var(--lm-canvas-blur, 20px) * 0.25)) saturate(1.18);
+}
+html[data-lm-canvas-tier="mid"] .lm-backdrop-video {
+	inset: 25% auto auto 25%;
+	width: 50%;
+	height: 50%;
+	transform: scale(calc(2 * (1 + var(--lm-canvas-blur-num, 20) * 0.006)));
+	filter: blur(calc(var(--lm-canvas-blur, 20px) * 0.5)) saturate(1.18);
+}
+html[data-lm-canvas-tier="sharp"] .lm-backdrop-video {
+	transform: none;
+	filter: saturate(1.18);
+}
+.lm-backdrop-video.is-visible {
+	opacity: 1;
+}
+.lm-backdrop-video-dim {
+	position: absolute;
+	inset: 0;
+	background: rgba(0, 0, 0, var(--lm-canvas-dim, 0.35));
+	pointer-events: none;
+}
+/* Clear panels on the light scheme lift the video toward white (matching Kawarp's light-clear treatment) */
+@media (prefers-reduced-transparency: no-preference) and (prefers-contrast: no-preference) {
+	html[data-lm-panels="clear"][data-lm-theme="light"] .lm-backdrop-video {
+		filter: blur(var(--lm-canvas-blur, 20px)) contrast(0.45) brightness(1.65);
+	}
+	html[data-lm-panels="clear"][data-lm-theme="light"][data-lm-canvas-tier="ultra"] .lm-backdrop-video {
+		filter: blur(calc(var(--lm-canvas-blur, 20px) * 0.125)) contrast(0.45) brightness(1.65);
+	}
+	html[data-lm-panels="clear"][data-lm-theme="light"][data-lm-canvas-tier="high"] .lm-backdrop-video {
+		filter: blur(calc(var(--lm-canvas-blur, 20px) * 0.25)) contrast(0.45) brightness(1.65);
+	}
+	html[data-lm-panels="clear"][data-lm-theme="light"][data-lm-canvas-tier="mid"] .lm-backdrop-video {
+		filter: blur(calc(var(--lm-canvas-blur, 20px) * 0.5)) contrast(0.45) brightness(1.65);
+	}
+	html[data-lm-panels="clear"][data-lm-theme="light"][data-lm-canvas-tier="sharp"] .lm-backdrop-video {
+		filter: contrast(0.45) brightness(1.65);
+	}
+	html[data-lm-panels="clear"][data-lm-theme="light"] .lm-backdrop-video-dim {
+		background: rgba(255, 255, 255, var(--lm-canvas-dim, 0.35));
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.lm-backdrop-video-wrap {
+		display: none !important;
+	}
+}
+
+/* Performance:
+   1. Disable :root @property color transitions (at 240 Hz, transitioning 8 inherited variables triggers ~144 full-DOM
+      style recalculations on every song change, stalling playbar updates). Video backdrop crossfades stay 600ms smooth.
+   2. Hide duplicate Right Sidebar Canvas <video> when a static cover image is present (theme.js pauses all sidebar
+      Canvas videos in Canvas mode to avoid double VP9 CPU decoding). */
+:root {
+	transition: none;
+}
+html[data-lm-suppress-sidebar-canvas="1"] .Root__right-sidebar .main-nowPlayingView-nowPlayingGrid:has([data-testid="track-visual-enhancement"] img) .canvasVideoContainerNPV,
+html[data-lm-suppress-sidebar-canvas="1"] .Root__right-sidebar [data-canvas-surface]:has(img) video {
+	visibility: hidden !important;
+}
+html[data-lm-suppress-sidebar-canvas="1"] .Root__right-sidebar .main-nowPlayingView-nowPlayingGrid:has(.canvasVideoContainerNPV) [data-testid="track-visual-enhancement"],
+html[data-lm-suppress-sidebar-canvas="1"] .Root__right-sidebar .main-nowPlayingView-nowPlayingGrid:has(.canvasVideoContainerNPV) [data-testid="track-visual-enhancement"] > :first-child,
+html[data-lm-suppress-sidebar-canvas="1"] .main-nowPlayingView-nowPlayingGrid > :has(.canvasVideoContainerNPV video) > [data-testid="track-visual-enhancement"] > :first-child:has(~ #SpicyLyricsNPVCard) {
+	visibility: visible !important;
+}
+/* In light mode on classic NPV, hiding .canvasVideoContainerNPV restores the light panel behind track info: keep dark ink */
+html[data-lm-theme="light"][data-lm-suppress-sidebar-canvas="1"] .Root__right-sidebar .main-nowPlayingView-nowPlayingGrid:has([data-testid="track-visual-enhancement"] img) .main-nowPlayingView-contextItemInfo {
+	--spice-text: var(--lm-label);
+	--text-base: var(--lm-label);
+	--text-subdued: var(--lm-label-2);
+	color: var(--lm-label);
+}
+html[data-lm-theme="light"][data-lm-suppress-sidebar-canvas="1"] .Root__right-sidebar .main-nowPlayingView-nowPlayingGrid:has([data-testid="track-visual-enhancement"] img) .main-nowPlayingView-contextItemInfo .main-trackInfo-artists :is(a, a [data-encore-id="text"]) {
+	color: var(--lm-accent) !important;
+}
+
+/* Settings window: Canvas blur & dim sliders (shown under Background when Canvas is selected) */
+.lm-canvas-controls {
+	display: grid;
+	gap: 8px;
+	margin-top: 4px;
+	padding: 10px 12px;
+	border-radius: 10px;
+	background: var(--lm-fill);
+}
+.lm-canvas-controls[hidden] {
+	display: none;
+}
+.lm-canvas-slider {
+	display: grid;
+	gap: 4px;
+}
+.lm-canvas-slider-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	font-size: 12px;
+}
+.lm-canvas-slider-name {
+	font-weight: 500;
+	color: var(--lm-label);
+}
+.lm-canvas-slider-value {
+	color: var(--lm-label-2);
+	font-variant-numeric: tabular-nums;
+}
+.lm-canvas-range {
+	width: 100%;
+	height: 4px;
+	margin: 4px 0;
+	appearance: none;
+	-webkit-appearance: none;
+	border-radius: 999px;
+	background: var(--lm-fill-2);
+	accent-color: var(--lm-accent);
+	cursor: pointer;
+}
+.lm-canvas-range::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	width: 14px;
+	height: 14px;
+	border-radius: 50%;
+	background: var(--lm-accent);
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+	cursor: pointer;
+}
+.lm-canvas-range:focus-visible {
+	outline: 2px solid var(--lm-accent);
+	outline-offset: 4px;
+}
+
+/* Live settings preview: Canvas follows the blur & dim sliders */
+.lm-preview[data-background="canvas"] .lm-preview-art {
+	filter: blur(calc(var(--lm-canvas-blur, 20px) * 0.45)) brightness(calc(1 - var(--lm-canvas-dim, 0.35)));
+	transform: scale(1.18);
+}
+.lm-preview[data-theme="light"][data-background="canvas"] .lm-preview-art {
+	filter: blur(calc(var(--lm-canvas-blur, 20px) * 0.45)) brightness(calc(1.25 - var(--lm-canvas-dim, 0.35) * 0.35)) contrast(0.75);
+}
+
+/* 14 · Visualizer (vivy) background — isolated host inside #lm-backdrop & controls ---- */
+
+.lm-backdrop-vivy-host {
+	position: absolute;
+	inset: 0;
+	z-index: 2;
+	overflow: hidden;
+	pointer-events: none;
+}
+#lm-backdrop.lm-vivy-active:not(.lm-vivy-transparent) .lm-backdrop-layer,
+#lm-backdrop.lm-vivy-active .lm-backdrop-canvas,
+#lm-backdrop.lm-vivy-active .lm-backdrop-video-wrap {
+	display: none;
+}
+html:not([data-lm-theme="light"]) #lm-backdrop.lm-vivy-active::after {
+	display: none;
+}
+@media (prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce) {
+	.lm-backdrop-vivy-host {
+		display: none !important;
+	}
+}
+
+/* Keep 5-option Background segmented control readable without truncation */
+.lm-segmented:has(> button:nth-of-type(5)) button {
+	padding: 6px 5px;
+	font-size: 12px;
+}
+.lm-vivy-preset-group button[aria-checked="true"] {
+	background: var(--lm-fill-2);
+	color: var(--lm-label);
+}
+.lm-vivy-resettable {
+	cursor: default;
+	user-select: none;
+}
+.lm-vivy-note {
+	font-size: 11px;
+	line-height: 1.4;
+	color: var(--lm-label-2);
+}
+.lm-preview[data-background="visualizer"] .lm-preview-art {
+	background:
+		radial-gradient(ellipse 90% 42% at 50% 62%, color-mix(in srgb, var(--lm-accent) 68%, transparent), transparent 72%),
+		linear-gradient(180deg, #000 0%, #05070a 55%, color-mix(in srgb, var(--lm-accent) 32%, #000) 100%) !important;
+	filter: brightness(calc(1 - var(--lm-vivy-dim, 0.35) * 0.75));
+	transform: none;
 }
