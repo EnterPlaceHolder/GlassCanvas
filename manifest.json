@@ -1,7 +1,7 @@
 {
 	"name": "GlassCanvas",
 	"description": "Apple Music-inspired translucent glass theme with Spotify Canvas & Motion Artwork video backgrounds, optional Vivy visualizer integration, performance profiles, and full custom settings.",
-	"preview": "screenshots/home-dark.webp",
+	"preview": "screenshots/canvas-hero.jpg",
 	"readme": "README.md",
 	"usercss": "user.css",
 	"schemes": "color.ini",
