@@ -7,9 +7,6 @@
 	"schemes": "color.ini",
 	"branch": "main",
 	"include": ["https://raw.githubusercontent.com/EnterPlaceHolder/GlassCanvas/main/theme.js"],
-	"authors": [
-		{ "name": "EnterPlaceHolder", "url": "https://github.com/EnterPlaceHolder" },
-		{ "name": "fraustiz", "url": "https://github.com/fraustiz" }
-	],
+	"authors": [{ "name": "EnterPlaceHolder", "url": "https://github.com/EnterPlaceHolder" }],
 	"tags": ["dark", "light", "glass", "dynamic colours", "apple", "canvas", "visualizer"]
 }
