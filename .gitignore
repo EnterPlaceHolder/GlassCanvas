@@ -13,5 +13,6 @@ desktop.ini
 .idea/
 
 # Tooling
+.impeccable/
 node_modules/
 *.log

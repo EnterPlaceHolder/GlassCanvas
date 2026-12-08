@@ -1,11 +1,15 @@
 {
-	"name": "LiquidMusicCanvas",
-	"description": "LiquidMusic with Spotify Canvas and Motion Artwork video backgrounds, frosted glass, a floating player and an accent colour taken from the song's artwork.",
+	"name": "GlassCanvas",
+	"description": "Apple Music-inspired translucent glass theme with Spotify Canvas & Motion Artwork video backgrounds, optional Vivy visualizer integration, performance profiles, and full custom settings.",
 	"preview": "screenshots/home-dark.webp",
 	"readme": "README.md",
 	"usercss": "user.css",
 	"schemes": "color.ini",
-	"include": ["theme.js"],
-	"authors": [{ "name": "fraustiz", "url": "https://github.com/fraustiz" }],
-	"tags": ["dark", "light", "glass", "dynamic colours", "apple", "canvas"]
+	"branch": "main",
+	"include": ["https://raw.githubusercontent.com/EnterPlaceHolder/GlassCanvas/main/theme.js"],
+	"authors": [
+		{ "name": "EnterPlaceHolder", "url": "https://github.com/EnterPlaceHolder" },
+		{ "name": "fraustiz", "url": "https://github.com/fraustiz" }
+	],
+	"tags": ["dark", "light", "glass", "dynamic colours", "apple", "canvas", "visualizer"]
 }
