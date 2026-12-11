@@ -607,13 +607,19 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 
 	// Gives each element matched by a hook its class, when it doesn't already have it. Several passes, so hooks
 	// can build on classes added in the pass before. Returns how many classes were added.
-	function applyClassHooks(root, hooks, shallow = false) {
+	function applyClassHooks(root, hooks, shallow = false, onMatch = null) {
 		let added = 0;
+		let activeHooks = hooks;
 		for (let pass = 0; pass < 8; pass++) {
 			let addedThisPass = 0;
-			for (const [name, selector] of hooks) {
+			const addedNames = new Set();
+			for (let h = 0; h < activeHooks.length; h++) {
+				const hook = activeHooks[h];
+				const [name, selector] = hook;
 				if (!root.classList?.contains(name) && root.matches?.(selector)) {
 					root.classList.add(name);
+					onMatch?.(root, hook);
+					addedNames.add(name);
 					addedThisPass++;
 				}
 				if (!shallow && root.querySelectorAll) {
@@ -622,6 +628,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 						const el = matches[i];
 						if (!el.classList.contains(name)) {
 							el.classList.add(name);
+							onMatch?.(el, hook);
+							addedNames.add(name);
 							addedThisPass++;
 						}
 					}
@@ -629,6 +637,13 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			}
 			added += addedThisPass;
 			if (!addedThisPass) break;
+			activeHooks = hooks.filter(([, sel]) => {
+				for (const dep of addedNames) {
+					if (sel.includes(dep)) return true;
+				}
+				return false;
+			});
+			if (!activeHooks.length) break;
 		}
 		return added;
 	}
@@ -930,6 +945,13 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	const LIGHT_QUERY = "(prefers-color-scheme: light)";
 	// Under these preferences user.css makes every surface opaque: nothing to adapt
 	const SOLID_SURFACES_QUERY = "(prefers-reduced-transparency: reduce), (prefers-contrast: more)";
+	const MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+	const TRANSPARENCY_QUERY = "(prefers-reduced-transparency: reduce)";
+	const safeMq = (q) => (typeof matchMedia === "function" ? matchMedia(q) : { matches: false, addEventListener() {}, removeEventListener() {} });
+	const mqLight = safeMq(LIGHT_QUERY);
+	const mqSolid = safeMq(SOLID_SURFACES_QUERY);
+	const mqMotion = safeMq(MOTION_QUERY);
+	const mqTransparency = safeMq(TRANSPARENCY_QUERY);
 	const WINDOW_BG = { dark: BLACK, light: { r: 242, g: 242, b: 247 } };
 	const UNKNOWN_ARTWORK = { r: 128, g: 128, b: 128 };
 	const root = document.documentElement;
@@ -967,8 +989,35 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	// reads .main-trackList-trackListRow in new rows) find them. Once the main view exists it decides: with the map
 	// present the main view already carries its name, and only the hooks for what the map may miss (the pill, the
 	// [data-npv-root] panel) keep running.
+	const HOOK_IGNORE_CLOSEST = "#lm-backdrop, #lm-glass-optics, .lm-settings-shell, .ReactModalPortal, #popup-modal, [data-tippy-root], #context-menu, .os-scrollbar, generic-modal, .GenericModal__overlay";
+	const STRUCTURAL_CLASS_RE = /\b(?:Root|YourLibraryX|LayoutResizer__inline-start|NowPlayingView|contentSpacing|canvasVideoContainerNPV)\b/;
+	const MAIN_HOOK_RE = /#main-view|topbar|entity-header|action-bar-row|card|playlist-|main-entityHeader|main-topBar|main-trackList|progress-bar/;
+	const LIB_HOOK_RE = /Root__nav-bar|YourLibraryX|main-yourLibraryX|main-navBar/;
+	const NAV_HOOK_RE = /#global-nav-bar|main-globalNav|main-actionButtons/;
+	const PILL_HOOK_RE = /now-playing-bar|player-controls|general-controls|playback-position|now-playing-widget|main-trackInfo|progress-bar/;
+	const RIGHT_HOOK_RE = /Root__right-sidebar|LayoutResizer__inline-start|NowPlayingView|data-npv-root|NPV_Panel_OpenDiv|cover-art-slot|main-nowPlayingView|main-trackInfo|progress-bar/;
+
 	function startClassHooks() {
 		let hooks = null;
+		let regions = null;
+		const hookedElements = new WeakMap();
+		const recordHook = (el, hook) => {
+			let set = hookedElements.get(el);
+			if (!set) {
+				set = new Set();
+				hookedElements.set(el, set);
+			}
+			set.add(hook);
+		};
+		const hooksForNode = (el) => {
+			if (!regions || !hooks) return hooks;
+			if (el.closest?.("#main-view, .Root__main-view")) return regions.main;
+			if (el.closest?.("#Desktop_LeftSidebar_Id, .Root__nav-bar, .YourLibraryX")) return regions.lib;
+			if (el.closest?.("#global-nav-bar, .Root__globalNav")) return regions.nav;
+			if (el.closest?.(".Root__now-playing-bar, [data-testid='now-playing-bar']")) return regions.pill;
+			if (el.closest?.(".Root__right-sidebar, .NowPlayingView, [data-npv-root], [data-testid='NPV_Panel_OpenDiv']")) return regions.right;
+			return hooks;
+		};
 		const decide = () => {
 			const mainView = document.querySelector("#main-view, .Root__main-view");
 			if (!mainView || !document.body) return false;
@@ -982,8 +1031,15 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 					return false;
 				}
 			});
-			if (translate) root.dataset.lmClassHooks = "on";
-			applyClassHooks(document.body, hooks);
+			regions = {
+				main: hooks.filter(([, sel]) => MAIN_HOOK_RE.test(sel)),
+				lib: hooks.filter(([, sel]) => LIB_HOOK_RE.test(sel)),
+				nav: hooks.filter(([, sel]) => NAV_HOOK_RE.test(sel)),
+				pill: hooks.filter(([, sel]) => PILL_HOOK_RE.test(sel)),
+				right: hooks.filter(([, sel]) => RIGHT_HOOK_RE.test(sel)),
+			};
+			if (translate) setRootDataIfChanged("lmClassHooks", "on");
+			applyClassHooks(document.body, hooks, false, recordHook);
 			return true;
 		};
 		let hooksDirty = false;
@@ -996,34 +1052,48 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 					hooksDirty = true;
 					return;
 				}
-				// On childList mutations, scan newly added subtrees plus shallow check on the parent; on class mutations,
-				// check only the mutated element itself. Ignore our own backdrop/optics nodes.
+				// On childList mutations, scan newly added subtrees partitioned by DOM region; on class mutations,
+				// re-check only elements previously hooked by us (O(1)) or elements carrying structural anchors.
 				const subtrees = [];
-				const shallowTargets = new Set();
+				const childTargets = new Set();
+				const attrTargets = new Set();
 				for (let i = 0; i < records.length; i++) {
 					const record = records[i];
 					const target = record.target;
-					if (!target || target.nodeType !== 1 || target.closest?.("#lm-backdrop, #lm-glass-optics")) continue;
+					if (!target || target.nodeType !== 1 || target.closest?.(HOOK_IGNORE_CLOSEST)) continue;
 					if (record.type === "childList") {
 						if (record.addedNodes.length) {
 							for (let j = 0; j < record.addedNodes.length; j++) {
 								const added = record.addedNodes[j];
-								if (added.nodeType === 1 && !added.closest?.("#lm-backdrop, #lm-glass-optics")) subtrees.push(added);
+								if (added.nodeType === 1 && !added.closest?.(HOOK_IGNORE_CLOSEST)) subtrees.push(added);
 							}
 						}
-						shallowTargets.add(target);
+						childTargets.add(target);
 					} else if (record.type === "attributes") {
-						shallowTargets.add(target);
+						attrTargets.add(target);
 					}
 				}
-				if (!subtrees.length && !shallowTargets.size) return;
+				if (!subtrees.length && !childTargets.size && !attrTargets.size) return;
 				const roots = outermostNodes(subtrees);
 				for (let i = 0; i < roots.length; i++) {
 					const node = roots[i];
-					if (node.isConnected) applyClassHooks(node, hooks, false);
+					if (!node.isConnected) continue;
+					const h = hooksForNode(node);
+					if (h.length) applyClassHooks(node, h, false, recordHook);
 				}
-				for (const el of shallowTargets) {
-					if (el.isConnected) applyClassHooks(el, hooks, true);
+				for (const el of childTargets) {
+					if (!el.isConnected) continue;
+					const h = hooksForNode(el);
+					if (h.length) applyClassHooks(el, h, true, recordHook);
+				}
+				for (const el of attrTargets) {
+					if (!el.isConnected) continue;
+					const prev = hookedElements.get(el);
+					if (prev) applyClassHooks(el, [...prev], true, recordHook);
+					else if (typeof el.className === "string" && STRUCTURAL_CLASS_RE.test(el.className)) {
+						const h = hooksForNode(el);
+						if (h.length) applyClassHooks(el, h, true, recordHook);
+					}
 				}
 				observer.takeRecords();
 			});
@@ -1033,7 +1103,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			if (!document.hidden && hooksDirty && hooks?.length && document.body) {
 				hooksDirty = false;
 				safe(() => {
-					applyClassHooks(document.body, hooks, false);
+					applyClassHooks(document.body, hooks, false, recordHook);
 					observer.takeRecords();
 				});
 			}
@@ -1054,6 +1124,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	// not the expanded view: marking them as cinema lyrics would hide the very sidebar containing them.
 	const CINEMA_VIEW = ".Root__top-container > :not(.Root__right-sidebar, .Root__main-view, .Root__nav-bar) > .main-actionBar-ActionBarContainer";
 	const LYRICS_MARKS = ["data-lm-view-colours", "data-lm-lyrics", "data-lm-lyrics-host", "data-lm-before-lyrics"];
+	const LYRICS_IGNORE_CLOSEST = "#main-view, .Root__main-view, .Root__nav-bar, #Desktop_LeftSidebar_Id, .Root__right-sidebar, .lm-settings-shell, #lm-backdrop, #lm-glass-optics, [data-tippy-root], #context-menu, .Root__now-playing-bar, .os-scrollbar, generic-modal, .GenericModal__overlay";
+	let hasLyricsMarks = false;
 
 	function markLyricsViews() {
 		const marks = new Map(LYRICS_MARKS.map((name) => [name, new Set()]));
@@ -1074,22 +1146,43 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			// `[style*="--cinema-mode-bg-color"]:has(> lyrics)`
 			if (lyrics.parentElement?.matches(VIEW_COLOURS)) marks.get("data-lm-lyrics-host").add(lyrics.parentElement);
 		}
+		let anyMarked = false;
 		for (const [name, elements] of marks) {
+			if (elements.size) anyMarked = true;
 			for (const el of document.querySelectorAll(`[${name}]`)) if (!elements.has(el)) el.removeAttribute(name);
 			for (const el of elements) if (!el.hasAttribute(name)) el.setAttribute(name, "");
 		}
+		hasLyricsMarks = anyMarked;
 		const lyricsView = marks.get("data-lm-lyrics").size > 0;
 		if (lyricsView !== root.hasAttribute("data-lm-lyrics-view")) root.toggleAttribute("data-lm-lyrics-view", lyricsView);
 	}
 
 	function watchLyricsViews() {
 		let timer = 0;
-		const schedule = () => {
-			if (!timer && !document.hidden && canvasState.focused) timer = setTimeout(() => ((timer = 0), safe(markLyricsViews)), 400);
+		const schedule = (records = null) => {
+			if (timer || document.hidden || !canvasState.focused) return;
+			if (
+				records &&
+				!hasLyricsMarks &&
+				!root.hasAttribute("data-cinema-npv-postenter") &&
+				!root.hasAttribute("data-cinema-npv-preexit") &&
+				root.dataset.lmPage !== "lyrics"
+			) {
+				let relevant = false;
+				for (let i = 0; i < records.length; i++) {
+					const t = records[i].target;
+					if (t?.nodeType === 1 && !t.closest?.(LYRICS_IGNORE_CLOSEST)) {
+						relevant = true;
+						break;
+					}
+				}
+				if (!relevant) return;
+			}
+			timer = setTimeout(() => ((timer = 0), safe(markLyricsViews)), 400);
 		};
 		// Elements come and go with the view; Spotify flags cinema state on <html> (ignore unrelated root.style changes)
-		const bodyObserver = new MutationObserver(schedule);
-		const rootObserver = new MutationObserver(schedule);
+		const bodyObserver = new MutationObserver((records) => schedule(records));
+		const rootObserver = new MutationObserver(() => schedule(null));
 		const connect = () => {
 			if (document.hidden) return;
 			bodyObserver.observe(document.body, { childList: true, subtree: true });
@@ -1104,12 +1197,12 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			}
 		};
 		connect();
-		window.addEventListener("focus", schedule);
+		window.addEventListener("focus", () => schedule(null));
 		document.addEventListener("visibilitychange", () => {
 			if (document.hidden) disconnect();
 			else {
 				connect();
-				schedule();
+				schedule(null);
 			}
 		});
 		safe(markLyricsViews);
@@ -1151,20 +1244,58 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	// glass layer behind the two (see .main-trackList-trackListHeader). CSS can't tell the bar that the header is
 	// stuck, and Spotify's own mark, a class, comes late on a fast scroll: the header's background lingered after
 	// it had left. Checked as the page scrolls, once per frame: a few rectangles, nothing when they haven't changed.
+	let syncStuckHeaders = () => {};
 	function watchStuckListHeaders() {
 		let pending = 0;
+		let cachedMainView = null;
+		let cachedBar = null;
 		const update = () => {
 			pending = 0;
-			const bar = document.querySelector("[data-testid='topbar']");
-			const edge = bar ? bar.getBoundingClientRect().bottom : null;
-			for (const header of document.querySelectorAll("#main-view .main-trackList-trackListHeader")) {
-				const stuck = edge !== null && Math.abs(header.getBoundingClientRect().top - edge) < 1;
-				if (stuck !== header.hasAttribute("data-lm-stuck")) header.toggleAttribute("data-lm-stuck", stuck);
+			if (document.hidden) return;
+			if (!cachedMainView || !cachedMainView.isConnected) {
+				cachedMainView = document.querySelector(".Root__main-view, #main-view");
+			}
+			const mainView = cachedMainView;
+			const scope = mainView || document;
+			const headers = scope.querySelectorAll(".main-trackList-trackListHeader");
+			if (!headers.length) {
+				if (mainView?.hasAttribute("data-lm-header-stuck")) mainView.removeAttribute("data-lm-header-stuck");
+				return;
+			}
+			if (!cachedBar || !cachedBar.isConnected) {
+				cachedBar = scope.querySelector("[data-testid='topbar']");
+			}
+			const edge = cachedBar ? cachedBar.getBoundingClientRect().bottom : null;
+			const stuckStates = [];
+			let anyStuck = false;
+			for (let i = 0; i < headers.length; i++) {
+				const h = headers[i];
+				const stuck = edge !== null && Math.abs(h.getBoundingClientRect().top - edge) < 1;
+				stuckStates.push(stuck);
+				if (stuck) anyStuck = true;
+			}
+			for (let i = 0; i < headers.length; i++) {
+				const h = headers[i];
+				const stuck = stuckStates[i];
+				if (stuck !== h.hasAttribute("data-lm-stuck")) h.toggleAttribute("data-lm-stuck", stuck);
+			}
+			if (mainView && anyStuck !== mainView.hasAttribute("data-lm-header-stuck")) {
+				mainView.toggleAttribute("data-lm-header-stuck", anyStuck);
 			}
 		};
-		// Scroll events don't bubble: caught on their way down, whichever page's list is scrolling
-		document.addEventListener("scroll", () => (pending ||= requestAnimationFrame(() => safe(update))), { capture: true, passive: true });
-		root.dataset.lmStuckHeaders = "on";
+		syncStuckHeaders = update;
+		// Scroll events don't bubble: ignore sidebars/modals/dropdowns and only check when scrolling inside #main-view.
+		document.addEventListener(
+			"scroll",
+			(event) => {
+				if (document.hidden) return;
+				const target = event?.target;
+				if (target && target.nodeType === 1 && !target.closest?.("#main-view, .Root__main-view")) return;
+				pending ||= requestAnimationFrame(() => safe(update));
+			},
+			{ capture: true, passive: true },
+		);
+		setRootDataIfChanged("lmStuckHeaders", "on");
 	}
 	safe(watchStuckListHeaders);
 
@@ -1192,6 +1323,12 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	function setRootPropIfChanged(name, value) {
 		if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value);
 	}
+	function removeRootPropIfPresent(name) {
+		if (root.style.getPropertyValue(name)) root.style.removeProperty(name);
+	}
+	function setRootDataIfChanged(key, value) {
+		if (root.dataset[key] !== value) root.dataset[key] = value;
+	}
 
 	function setSpice(name, rgb) {
 		setRootPropIfChanged(`--spice-${name}`, toHex(rgb));
@@ -1201,9 +1338,9 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	// Thickens the translucent panels just enough for the current artwork and returns the rendered surface
 	// the accent has to contrast with (the opaque reference when the panels are solid).
 	function applySurfaces() {
-		if (matchMedia(SOLID_SURFACES_QUERY).matches) {
+		if (mqSolid.matches) {
 			for (const prop of ["--lm-bg-content", "--lm-glass-thick-bg", "--lm-glass-regular-bg", "--lm-glass-thin-bg"]) {
-				root.style.removeProperty(prop);
+				removeRootPropIfPresent(prop);
 			}
 			return CONTENT_BG[state.mode];
 		}
@@ -1216,10 +1353,10 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		// Clear panels: backdrop is graded like Spicy Lyrics' card; clearTint lets the user dial in extra dark/light
 		// tint across panels, playbar, toolbar, sticky bars, and menus.
 		if (panel === "clear") {
-			root.style.removeProperty("--lm-bg-content");
-			root.style.removeProperty("--lm-glass-thick-bg");
-			root.style.removeProperty("--lm-glass-regular-bg");
-			root.style.removeProperty("--lm-glass-thin-bg");
+			removeRootPropIfPresent("--lm-bg-content");
+			removeRootPropIfPresent("--lm-glass-thick-bg");
+			removeRootPropIfPresent("--lm-glass-regular-bg");
+			removeRootPropIfPresent("--lm-glass-thin-bg");
 			const grade = state.mode === "dark" ? (c) => c * 0.6 : (c) => Math.min(255, c * 0.68 + 130);
 			const graded = { r: Math.round(grade(baseArtwork.r)), g: Math.round(grade(baseArtwork.g)), b: Math.round(grade(baseArtwork.b)) };
 			const t = prefs.clearTint / 100;
@@ -1241,8 +1378,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const s = adaptSurfaces(artwork, state.mode, isLiquid);
 			setRootPropIfChanged("--lm-bg-content", rgba(s.content.rgb, s.content.alpha));
 			setRootPropIfChanged("--lm-glass-thick-bg", rgba(s.glass.rgb, s.glass.alpha));
-			root.style.removeProperty("--lm-glass-regular-bg");
-			root.style.removeProperty("--lm-glass-thin-bg");
+			removeRootPropIfPresent("--lm-glass-regular-bg");
+			removeRootPropIfPresent("--lm-glass-thin-bg");
 			return s.worst;
 		}
 
@@ -1278,12 +1415,12 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 
 	function applyMode() {
 		const appearance = appearanceMode();
-		Object.assign(state, resolveMode(appearance === "default" ? Spicetify.Config?.color_scheme : appearance, matchMedia(LIGHT_QUERY).matches));
-		root.dataset.lmTheme = state.mode;
+		Object.assign(state, resolveMode(appearance === "default" ? Spicetify.Config?.color_scheme : appearance, mqLight.matches));
+		setRootDataIfChanged("lmTheme", state.mode);
 		for (const [name, hex] of Object.entries(NEUTRALS[state.mode])) {
 			if (state.auto || appearance !== "default") setSpice(name, parseColor(hex));
 			// A fixed scheme gets its colours from color.ini (or the Marketplace): drop what auto mode set inline
-			else for (const prefix of ["--spice-", "--spice-rgb-"]) root.style.removeProperty(prefix + name);
+			else for (const prefix of ["--spice-", "--spice-rgb-"]) removeRootPropIfPresent(prefix + name);
 		}
 		applyCustomThemeTokens();
 		applyGlassStyle();
@@ -1399,12 +1536,24 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	};
 	const KAWARP_TRANSITION = 1000;
 	const COVER_PREVIEW_AFTER_MS = 250; // full-size cover not in by then: show the small one first
-	const MOTION_QUERY = "(prefers-reduced-motion: reduce)";
-	const TRANSPARENCY_QUERY = "(prefers-reduced-transparency: reduce)";
+
+	const storageCache = new Map();
+	if (typeof window !== "undefined") {
+		window.addEventListener("storage", (e) => {
+			if (!e || !e.key) storageCache.clear();
+			else storageCache.delete(e.key);
+		});
+	}
 
 	function storedChoice(key, modes) {
 		try {
-			const value = localStorage.getItem(key);
+			let value;
+			if (storageCache.has(key)) {
+				value = storageCache.get(key);
+			} else {
+				value = localStorage.getItem(key);
+				storageCache.set(key, value);
+			}
 			return modes.some(([id]) => id === value) ? value : modes[0][0];
 		} catch {
 			return modes[0][0];
@@ -1445,7 +1594,6 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		(document.head || document.documentElement).append(link);
 	}
 	const ENGINE_SPEC = {
-		onBatteryAction: { type: "enum", values: ["play", "freeze", "static"] },
 		unfocusedAction: { type: "enum", values: ["play", "pause", "unload"] },
 		deepSleepMinimized: { type: "bool" },
 		hiddenReleaseSec: { type: "num", min: 0, max: 30, step: 1 },
@@ -1525,7 +1673,6 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	const PERF_ENGINE_DEFAULTS = {
 		"max-effect": {
 			...THEME_CUSTOM_DEFAULTS,
-			onBatteryAction: "play",
 			unfocusedAction: "pause",
 			deepSleepMinimized: true,
 			hiddenReleaseSec: 5,
@@ -1546,7 +1693,6 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		},
 		"memory-saver": {
 			...THEME_CUSTOM_DEFAULTS,
-			onBatteryAction: "play",
 			unfocusedAction: "unload",
 			deepSleepMinimized: true,
 			hiddenReleaseSec: 0,
@@ -1568,7 +1714,6 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		},
 		"battery-saver": {
 			...THEME_CUSTOM_DEFAULTS,
-			onBatteryAction: "play",
 			unfocusedAction: "pause",
 			deepSleepMinimized: true,
 			hiddenReleaseSec: 5,
@@ -1593,7 +1738,6 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		},
 		"max-saver": {
 			...THEME_CUSTOM_DEFAULTS,
-			onBatteryAction: "play",
 			unfocusedAction: "unload",
 			deepSleepMinimized: true,
 			hiddenReleaseSec: 0,
@@ -1675,14 +1819,11 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		return canvasState.focused;
 	}
 	function perfDisablesHeavyBg() {
-		const cfg = activeEngineConfig();
-		if (cfg.heavyBgMode === "static") return true;
-		return cfg.onBatteryAction === "static" && !!canvasState.onBattery;
+		return activeEngineConfig().heavyBgMode === "static";
 	}
 	function perfFreezesMotion() {
-		const cfg = activeEngineConfig();
-		if (cfg.heavyBgMode === "freeze" || cfg.heavyBgMode === "static") return true;
-		return (cfg.onBatteryAction === "freeze" || cfg.onBatteryAction === "static") && !!canvasState.onBattery;
+		const mode = activeEngineConfig().heavyBgMode;
+		return mode === "freeze" || mode === "static";
 	}
 	function perfDisablesKawarp() {
 		const cfg = activeEngineConfig();
@@ -1703,8 +1844,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 
 	// The player's layout and width live on <html> for user.css
 	function applyPlayerMode() {
-		root.dataset.lmPlayerLayout = playerLayout();
-		root.dataset.lmPlayerWidth = playerWidth();
+		setRootDataIfChanged("lmPlayerLayout", playerLayout());
+		setRootDataIfChanged("lmPlayerWidth", playerWidth());
 	}
 
 	// Per-theme Glass & Background customization sliders, stored independently per Performance profile.
@@ -1750,6 +1891,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		canvasBlur: [0, 60, 1],
 		canvasDim: [0, 0.85, 0.05],
 		vivyDim: [0, 0.9, 0.01],
+		lcdGlowStrength: [0, 100, 5],
 	};
 	const PERF_DEFAULTS = {
 		"max-effect": {
@@ -1758,6 +1900,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			canvasBlur: 20,
 			canvasDim: 0.35,
 			vivyDim: 0.35,
+			lcdGlowStrength: THEME_CUSTOM_DEFAULTS.lcdGlowStrength,
 		},
 		"memory-saver": {
 			bgMode: "static",
@@ -1780,6 +1923,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			canvasBlur: 20,
 			canvasDim: 0.35,
 			vivyDim: 0.35,
+			lcdGlowStrength: THEME_CUSTOM_DEFAULTS.lcdGlowStrength,
 		},
 		"battery-saver": {
 			bgMode: "classic",
@@ -1802,6 +1946,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			canvasBlur: 20,
 			canvasDim: 0.35,
 			vivyDim: 0.35,
+			lcdGlowStrength: THEME_CUSTOM_DEFAULTS.lcdGlowStrength,
 		},
 		"max-saver": {
 			bgMode: "classic",
@@ -1824,6 +1969,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			canvasBlur: 20,
 			canvasDim: 0.35,
 			vivyDim: 0.35,
+			lcdGlowStrength: THEME_CUSTOM_DEFAULTS.lcdGlowStrength,
 		},
 	};
 	PERF_DEFAULTS.custom = { ...PERF_DEFAULTS["max-effect"], bgMode: null, ...PERF_ENGINE_DEFAULTS.custom };
@@ -1948,9 +2094,26 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		return map;
 	}
 
-	function savePerfSettingsStore() {
+	let perfSettingsSaveTimer = 0;
+	function flushPerfSettingsStore() {
+		if (perfSettingsSaveTimer) {
+			clearTimeout(perfSettingsSaveTimer);
+			perfSettingsSaveTimer = 0;
+		}
 		if (!perfSettingsCache) return;
 		store(PERF_SETTINGS_KEY, JSON.stringify(perfSettingsCache));
+	}
+	function savePerfSettingsStore(immediate = false) {
+		if (!perfSettingsCache) return;
+		if (immediate) {
+			flushPerfSettingsStore();
+			return;
+		}
+		if (perfSettingsSaveTimer) return;
+		perfSettingsSaveTimer = setTimeout(() => {
+			perfSettingsSaveTimer = 0;
+			flushPerfSettingsStore();
+		}, 150);
 	}
 
 	function activePerfStoreKey() {
@@ -2003,7 +2166,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const map = readPerfSettingsStore();
 		const storeKey = customStoreKeyForSlot(slot);
 		map[storeKey] = { ...map[storeKey], bgMode: mode };
-		savePerfSettingsStore();
+		savePerfSettingsStore(true);
 		if (perfProfile() !== "custom") store(PERF_KEY, "custom");
 		if (slot === liveCustomSlot()) setBackgroundMode(mode);
 	}
@@ -2105,7 +2268,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const map = readPerfSettingsStore();
 		const storeKey = customStoreKeyForSlot(slot);
 		map[storeKey] = { ...PERF_DEFAULTS[presetId], ...PERF_ENGINE_DEFAULTS[presetId], bgMode: PERF_DEFAULTS[presetId].bgMode || null };
-		savePerfSettingsStore();
+		savePerfSettingsStore(true);
 		store(PERF_KEY, "custom");
 		if (slot === liveCustomSlot()) {
 			if (PERF_DEFAULTS[presetId].bgMode) store(BG_KEY, PERF_DEFAULTS[presetId].bgMode);
@@ -2117,7 +2280,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const map = readPerfSettingsStore();
 		const storeKey = customStoreKeyForSlot(slot);
 		map[storeKey] = { ...PERF_DEFAULTS[storeKey] };
-		savePerfSettingsStore();
+		savePerfSettingsStore(true);
 		if (perfProfile() === "custom" && slot === liveCustomSlot()) {
 			applyPerfProfile(true);
 		}
@@ -2135,6 +2298,16 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		if (key === "liquidRefract" || key === "liquidFrost") root.dispatchEvent(new Event("lm-optics-change"));
 	}
 
+	function lcdGlowStrength() {
+		const v = activePerfPrefs().lcdGlowStrength;
+		return Number.isFinite(Number(v)) ? Math.round(Number(v)) : THEME_CUSTOM_DEFAULTS.lcdGlowStrength;
+	}
+
+	function setLcdGlowStrength(value) {
+		setActivePerfPref("lcdGlowStrength", value);
+		applyCustomThemeTokens();
+	}
+
 	function resetGlassPrefsForMode(mode) {
 		const map = readPerfSettingsStore();
 		const storeKey = activePerfStoreKey();
@@ -2149,7 +2322,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 						: Object.keys(GLASS_DEFAULTS);
 		for (const k of keys) next[k] = profileDefault(k, storeKey);
 		map[storeKey] = next;
-		savePerfSettingsStore();
+		savePerfSettingsStore(true);
 		applyGlassStyle();
 		safe(applyAccent);
 		root.dispatchEvent(new Event("lm-optics-change"));
@@ -2163,7 +2336,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			return;
 		}
 		map[id] = { ...PERF_DEFAULTS[id] };
-		savePerfSettingsStore();
+		savePerfSettingsStore(true);
 		if (PERF_DEFAULTS[id]?.bgMode) {
 			store(BG_KEY, PERF_DEFAULTS[id].bgMode);
 		}
@@ -2306,17 +2479,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const effMb = cfg.canvasCacheTracks === 0 ? 0 : cfg.canvasCacheMb;
 		mem += Math.round(((effMb - 8) / 8) * 14 + ((cfg.canvasCacheTracks - 6) / 6) * 4);
 
-		// 5. Power, Battery & Focus automation
-		if (cfg.onBatteryAction === "freeze") {
-			gpu -= 8;
-			cpu -= 8;
-			batBonus += 16;
-		} else if (cfg.onBatteryAction === "static") {
-			gpu -= 12;
-			cpu -= 12;
-			mem -= 8;
-			batBonus += 24;
-		}
+		// 5. Focus & Sleep automation
 		if (cfg.unfocusedAction === "play") {
 			gpu += 16;
 			cpu += 14;
@@ -2410,14 +2573,20 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	// Lazily baked 128×128 monochrome noise tile for Frosted Acrylic Grain (0 KB allocated when grain = 0%).
 	let acrylicNoiseSeed = null;
 	let acrylicNoiseCanvas = null;
-	let acrylicNoiseCacheKey = "";
-	let acrylicNoiseUrl = "none";
+	let acrylicNoiseCtx = null;
+	let acrylicNoiseImg = null;
+	const acrylicNoiseCache = new Map();
 
 	function getAcrylicNoiseUrl(grainPercent, mode) {
 		const pct = Math.round(Math.min(100, Math.max(0, grainPercent)));
 		if (pct <= 0) return "none";
 		const key = `${pct}:${mode}`;
-		if (key === acrylicNoiseCacheKey) return acrylicNoiseUrl;
+		const cached = acrylicNoiseCache.get(key);
+		if (cached) {
+			acrylicNoiseCache.delete(key);
+			acrylicNoiseCache.set(key, cached);
+			return cached;
+		}
 		if (!acrylicNoiseSeed) {
 			acrylicNoiseSeed = new Uint8Array(128 * 128);
 			let seed = 0x9e3779b9;
@@ -2430,11 +2599,11 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			acrylicNoiseCanvas = document.createElement("canvas");
 			acrylicNoiseCanvas.width = 128;
 			acrylicNoiseCanvas.height = 128;
+			acrylicNoiseCtx = acrylicNoiseCanvas.getContext("2d");
 		}
-		const ctx = acrylicNoiseCanvas.getContext("2d");
-		if (!ctx) return "none";
-		const img = ctx.createImageData(128, 128);
-		const data = img.data;
+		if (!acrylicNoiseCtx) return "none";
+		acrylicNoiseImg ??= acrylicNoiseCtx.createImageData(128, 128);
+		const data = acrylicNoiseImg.data;
 		const maxAlpha = (pct / 100) * (mode === "light" ? 28 : 34); // subtle matte Windows Acrylic grain
 		for (let i = 0; i < acrylicNoiseSeed.length; i++) {
 			const v = acrylicNoiseSeed[i];
@@ -2447,10 +2616,13 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			data[p + 2] = shade;
 			data[p + 3] = a;
 		}
-		ctx.putImageData(img, 0, 0);
-		acrylicNoiseCacheKey = key;
-		acrylicNoiseUrl = `url("${acrylicNoiseCanvas.toDataURL("image/png")}")`;
-		return acrylicNoiseUrl;
+		acrylicNoiseCtx.putImageData(acrylicNoiseImg, 0, 0);
+		const url = `url("${acrylicNoiseCanvas.toDataURL("image/png")}")`;
+		acrylicNoiseCache.set(key, url);
+		while (acrylicNoiseCache.size > 24) {
+			acrylicNoiseCache.delete(acrylicNoiseCache.keys().next().value);
+		}
+		return url;
 	}
 
 	function applyGlassStyle() {
@@ -2458,7 +2630,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const noBlur = !!activeEngineConfig().disableAllBlur;
 		const panel = panelsMode();
 		const isLight = state.mode === "light";
-		root.dataset.lmNoBlur = noBlur ? "1" : "0";
+		setRootDataIfChanged("lmNoBlur", noBlur ? "1" : "0");
 		// Smoothly ramp saturation from 100% at 0px up to target% so dragging a blur slider off 0px never flashes/pops.
 		const satRamp = (blurPx, maxSat, rampPx = 16) => `${Math.round(100 + Math.min(1, Math.max(0, blurPx) / rampPx) * (maxSat - 100))}%`;
 
@@ -2476,11 +2648,11 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		setRootPropIfChanged("--lm-frost-sidebar-sat", satRamp(frostSide, 180, 16));
 		setRootPropIfChanged("--lm-frost-main-blur", `${frostMain}px`);
 		setRootPropIfChanged("--lm-frost-main-sat", satRamp(frostMain, 180, 16));
-		root.dataset.lmFrostBlur = frostReg > 0 ? "1" : "0";
-		root.dataset.lmFrostSidebarBlur = frostSide > 0 ? "1" : "0";
-		root.dataset.lmFrostMainBlur = frostMain > 0 ? "1" : "0";
-		const wantGrain = panel === "glass" && p.frostGrain > 0 && !matchMedia(SOLID_SURFACES_QUERY).matches;
-		root.dataset.lmFrostGrain = wantGrain ? "1" : "0";
+		setRootDataIfChanged("lmFrostBlur", frostReg > 0 ? "1" : "0");
+		setRootDataIfChanged("lmFrostSidebarBlur", frostSide > 0 ? "1" : "0");
+		setRootDataIfChanged("lmFrostMainBlur", frostMain > 0 ? "1" : "0");
+		const wantGrain = panel === "glass" && p.frostGrain > 0 && !mqSolid.matches;
+		setRootDataIfChanged("lmFrostGrain", wantGrain ? "1" : "0");
 		setRootPropIfChanged("--lm-acrylic-noise", wantGrain ? getAcrylicNoiseUrl(p.frostGrain, state.mode) : "none");
 
 		// Liquid tokens (Centre Frost fallback, Custom Sidebar/Middle Blur, & Gloss / Specular Bevel scale)
@@ -2493,10 +2665,10 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		setRootPropIfChanged("--lm-liquid-sidebar-sat", satRamp(liqSide, 150, 10));
 		setRootPropIfChanged("--lm-liquid-main-blur", `${liqMain}px`);
 		setRootPropIfChanged("--lm-liquid-main-sat", satRamp(liqMain, 150, 12));
-		root.dataset.lmLiquidSidebarBlur = liqSide > 0 ? "1" : "0";
-		root.dataset.lmLiquidMainBlur = liqMain > 0 ? "1" : "0";
-		root.dataset.lmLiquidOptics = !noBlur && (p.liquidRefract > 0 || p.liquidFrost > 0) ? "1" : "0";
-		if (panel === "liquid" && !matchMedia(SOLID_SURFACES_QUERY).matches) {
+		setRootDataIfChanged("lmLiquidSidebarBlur", liqSide > 0 ? "1" : "0");
+		setRootDataIfChanged("lmLiquidMainBlur", liqMain > 0 ? "1" : "0");
+		setRootDataIfChanged("lmLiquidOptics", !noBlur && (p.liquidRefract > 0 || p.liquidFrost > 0) ? "1" : "0");
+		if (panel === "liquid" && !mqSolid.matches) {
 			const g = p.liquidGloss / 100;
 			const sc = (base) => Math.min(1, Math.max(0, Math.round(base * g * 1000) / 1000));
 			const hi = isLight ? sc(0.95) : sc(0.48);
@@ -2510,7 +2682,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			setRootPropIfChanged("--lm-glass-sheen", `linear-gradient(155deg, rgba(255, 255, 255, ${sheen1}), transparent 38%, transparent 65%, rgba(255, 255, 255, ${sheen2}))`);
 		} else {
 			for (const prop of ["--lm-glass-highlight", "--lm-glass-rim-side", "--lm-glass-rim-bottom", "--lm-glass-sheen"]) {
-				root.style.removeProperty(prop);
+				removeRootPropIfPresent(prop);
 			}
 		}
 
@@ -2535,9 +2707,9 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		setRootPropIfChanged("--lm-clear-sidebar-sat", satRamp(clrSide, 140, 12));
 		setRootPropIfChanged("--lm-clear-main-blur", `${clrMain}px`);
 		setRootPropIfChanged("--lm-clear-main-sat", satRamp(clrMain, 140, 12));
-		root.dataset.lmClearBlur = clrFloat > 0 ? "1" : "0";
-		root.dataset.lmClearSidebarBlur = clrSide > 0 ? "1" : "0";
-		root.dataset.lmClearMainBlur = clrMain > 0 ? "1" : "0";
+		setRootDataIfChanged("lmClearBlur", clrFloat > 0 ? "1" : "0");
+		setRootDataIfChanged("lmClearSidebarBlur", clrSide > 0 ? "1" : "0");
+		setRootDataIfChanged("lmClearMainBlur", clrMain > 0 ? "1" : "0");
 	}
 
 	function applyCustomThemeTokens() {
@@ -2548,23 +2720,20 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		setRootPropIfChanged("--lm-canvas-sat", String(Math.round((cfg.canvasSaturation / 100) * 100) / 100));
 		setRootPropIfChanged("--lm-canvas-overscan", String(cfg.canvasOverscan));
 		setRootPropIfChanged("--lm-canvas-fade", `${cfg.canvasFadeMs}ms`);
-		root.dataset.lmShadows = cfg.uiShadows ? "1" : "0";
-		root.dataset.lmMenuAnim = cfg.menuFadeAnim ? "1" : "0";
-		root.dataset.lmCardHover = cfg.cardHoverZoom ? "1" : "0";
+		setRootDataIfChanged("lmCanvasNofilter", canvasBlur() <= 0 && cfg.canvasSaturation === 100 ? "1" : "0");
+		setRootDataIfChanged("lmShadows", cfg.uiShadows ? "1" : "0");
+		setRootDataIfChanged("lmMenuAnim", cfg.menuFadeAnim ? "1" : "0");
+		setRootDataIfChanged("lmCardHover", cfg.cardHoverZoom ? "1" : "0");
 
 		if (isCustom && cfg.backdropScrim !== THEME_CUSTOM_DEFAULTS.backdropScrim) {
 			const a = Math.round((cfg.backdropScrim / 100) * 100) / 100;
 			setRootPropIfChanged("--lm-scrim", state.mode === "light" ? `rgba(255, 255, 255, ${a})` : `rgba(0, 0, 0, ${a})`);
 		} else {
-			root.style.removeProperty("--lm-scrim");
+			removeRootPropIfPresent("--lm-scrim");
 		}
-		if (isCustom && cfg.lcdGlowStrength !== THEME_CUSTOM_DEFAULTS.lcdGlowStrength) {
-			setRootPropIfChanged("--lm-ambience-strength-custom", `${cfg.lcdGlowStrength}%`);
-			root.dataset.lmCustomGlow = "1";
-		} else {
-			root.style.removeProperty("--lm-ambience-strength-custom");
-			root.dataset.lmCustomGlow = "0";
-		}
+		const glow = lcdGlowStrength();
+		setRootPropIfChanged("--lm-ambience-strength-custom", `${glow}%`);
+		setRootDataIfChanged("lmCustomGlow", "1");
 
 		if (isCustom) {
 			setRootPropIfChanged("--lm-gap", `${cfg.panelGap}px`);
@@ -2593,7 +2762,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				"--lm-edge-w",
 				"--lm-font",
 			]) {
-				root.style.removeProperty(prop);
+				removeRootPropIfPresent(prop);
 			}
 		}
 	}
@@ -2615,7 +2784,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 
 	// The panels' look lives on <html> for user.css; the accent is measured against what they now show
 	function applyPanelsMode() {
-		root.dataset.lmPanels = panelsMode();
+		setRootDataIfChanged("lmPanels", panelsMode());
 		applyGlassStyle();
 		root.dispatchEvent(new Event("lm-material-change"));
 		safe(applyAccent);
@@ -2636,6 +2805,10 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		if (loop.id) {
 			cancelAnimationFrame(loop.id);
 			loop.id = 0;
+		}
+		if (loop.timer) {
+			clearTimeout(loop.timer);
+			loop.timer = 0;
 		}
 		state.settleUntil = 0;
 		const kawarp = state.kawarp;
@@ -2733,37 +2906,56 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	// Kawarp's own start() runs an uncapped requestAnimationFrame loop: the theme renders from its own capped loop.
 	// start() still seeds Kawarp's clock (so the first frame doesn't jump by the time it was stopped); the loop it
 	// queues is cancelled at once (`animationId` is private, but a plain field), as Spicy Lyrics does.
-	const loop = { id: 0, last: 0 };
+	const loop = { id: 0, timer: 0, last: 0 };
 
 	function usesClassicBackdrop(mode) {
 		if (perfDisablesHeavyBg()) return true;
 		if (mode === "classic") return true;
 		if (perfDisablesKawarp() && (mode === "static" || mode === "animated")) return true;
-		return (mode === "canvas" || mode === "visualizer") && matchMedia(MOTION_QUERY).matches;
+		return (mode === "canvas" || mode === "visualizer") && mqMotion.matches;
 	}
 
 	function loopWanted() {
 		const mode = backgroundMode();
 		if (isCanvasCovering() || isVisualizerCovering() || perfDisablesKawarp()) return false;
 		const allowMotion = isEffectivelyFocused() && !perfFreezesMotion();
-		const animated = allowMotion && (mode === "animated" || (mode === "canvas" && !matchMedia(MOTION_QUERY).matches));
+		const animated = allowMotion && (mode === "animated" || (mode === "canvas" && !mqMotion.matches));
 		return (
 			!!state.kawarp &&
 			!document.hidden &&
-			!matchMedia(TRANSPARENCY_QUERY).matches &&
+			!mqTransparency.matches &&
 			(animated || performance.now() < state.settleUntil)
 		);
+	}
+
+	function scheduleNextKawarpTick(fps) {
+		if (fps >= 55) {
+			loop.id = requestAnimationFrame(tick);
+			return;
+		}
+		const wait = Math.max(4, Math.floor(1000 / fps - 4));
+		loop.timer = setTimeout(() => {
+			loop.timer = 0;
+			if (!loopWanted()) {
+				state.kawarp?.stop();
+				return;
+			}
+			loop.id = requestAnimationFrame(tick);
+		}, wait);
 	}
 
 	function tick(now) {
 		loop.id = 0;
 		const kawarp = state.kawarp;
 		if (!loopWanted()) return kawarp?.stop();
-		loop.id = requestAnimationFrame(tick);
 		const fps = Math.max(5, Math.min(60, activeEngineConfig().kawarpFps || BG_FPS));
-		if (now - loop.last < 1000 / fps - 2) return;
+		if (fps >= 55 && now - loop.last < 1000 / fps - 2) {
+			loop.id = requestAnimationFrame(tick);
+			return;
+		}
 		loop.last = now;
 		kawarp.renderFrame();
+		scheduleNextKawarpTick(fps);
 	}
 
 	function syncAnimation() {
@@ -2771,15 +2963,21 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		if (!kawarp) return;
 		applySpeed();
 		const wanted = loopWanted();
-		if (wanted && !loop.id) {
+		if (wanted && !loop.id && !loop.timer) {
 			kawarp.start();
 			if (kawarp.animationId != null) cancelAnimationFrame(kawarp.animationId);
 			kawarp.animationId = null;
 			loop.last = 0;
 			loop.id = requestAnimationFrame(tick);
-		} else if (!wanted && loop.id) {
-			cancelAnimationFrame(loop.id);
-			loop.id = 0;
+		} else if (!wanted && (loop.id || loop.timer)) {
+			if (loop.id) {
+				cancelAnimationFrame(loop.id);
+				loop.id = 0;
+			}
+			if (loop.timer) {
+				clearTimeout(loop.timer);
+				loop.timer = 0;
+			}
 			kawarp.stop();
 		}
 	}
@@ -2843,14 +3041,16 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	}
 
 	function store(key, value) {
+		const str = String(value);
+		storageCache.set(key, str);
 		try {
-			localStorage.setItem(key, value);
+			localStorage.setItem(key, str);
 		} catch {}
 	}
 
 	function applyPerfProfile(reloadBackdrops = true) {
 		const profile = perfProfile();
-		root.dataset.lmPerf = profile;
+		setRootDataIfChanged("lmPerf", profile);
 		trimCanvasCache();
 		writeVivyBgPrefs({ dim: vivyDim() });
 		applyCustomThemeTokens();
@@ -2919,7 +3119,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const map = readPerfSettingsStore();
 			if (map[profile]) {
 				map[profile] = { ...map[profile], bgMode: mode };
-				savePerfSettingsStore();
+				savePerfSettingsStore(true);
 			}
 		}
 		if (usesClassicBackdrop(mode) || mode === "visualizer") {
@@ -3040,7 +3240,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 
 	const LENS_SPRINGS = { slide: { omega: 14, zeta: 0.75 }, drag: { omega: 40, zeta: 0.999 } };
 	function segmentedLens(group, buttons, choose) {
-		// Two layers move together: the fill and shadow under the labels, the glass (rim, refraction) over them
+		// Two GPU-composited layers move together: the fill and shadow under the labels, the glass rim over them
 		const fill = document.createElement("span");
 		fill.className = "lm-segmented-lens lm-segmented-lens-fill";
 		const lens = document.createElement("span");
@@ -3059,30 +3259,28 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		let pressed = false;
 		let dragX = null;
 		let frame = 0;
+		let syncFrame = 0;
+		let syncRetries = 0;
 		let last = 0;
 		const selected = () => buttons.findIndex((button) => button.getAttribute("aria-checked") === "true");
 		const box = (button) => ({ x: button.offsetLeft + button.offsetWidth / 2, y: button.offsetTop, w: button.offsetWidth, h: button.offsetHeight });
 
-		// The refraction map is drawn once for the lens's resting size; its motion is a transform
-		function optics(width, height) {
-			const filter = refractionFilter(width, height, height / 2, 0.5);
-			if (!filter) return;
-			group.querySelector("svg")?.remove();
-			group.append(filter.svg);
-			lens.style.backdropFilter = `url("#${filter.id}")`;
-		}
-
-		function render() {
+		function render(sliding) {
 			const p = Math.min(Math.max(open.x, -0.12), 1.15);
 			const sx = (w.x / base.w) * (1 + 0.12 * p);
 			const sy = 1 + 0.35 * p;
+			const transform = `translate3d(${(x.x - base.w / 2).toFixed(2)}px, 0, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
 			for (const layer of layers) {
-				layer.style.transform = `translate(${(x.x - base.w / 2).toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
-				layer.style.setProperty("--lm-lens-open", Math.min(Math.max(open.x, 0), 1).toFixed(3));
+				layer.style.transform = transform;
+				layer.classList.toggle("is-sliding", sliding);
 			}
 		}
 		function tick(now) {
 			frame = 0;
+			if (!lens.isConnected || group.offsetParent === null) {
+				last = 0;
+				return;
+			}
 			const dt = last ? Math.min((now - last) / 1000, 1 / 20) : 1 / 60;
 			last = now;
 			const target = dragX === null ? goal : { ...goal, x: dragX };
@@ -3091,31 +3289,68 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const b = stepSpring(w, target.w, spring, dt);
 			const traveling = dragX === null && Math.abs(x.x - goal.x) > goal.w * 0.06;
 			const c = stepSpring(open, pressed || traveling ? 1 : 0, SWELL_SPRINGS.press, dt);
-			render();
-			if (a || b || c || pressed) frame = requestAnimationFrame(tick);
-			else last = 0;
+			if (a || b || c || pressed) {
+				render(pressed || open.x > 0.08);
+				frame = requestAnimationFrame(tick);
+			} else {
+				base = goal;
+				x.x = goal.x;
+				w.x = goal.w;
+				open.x = 0;
+				for (const layer of layers) {
+					layer.style.width = `${goal.w}px`;
+					layer.style.height = `${goal.h}px`;
+					layer.style.top = `${goal.y}px`;
+				}
+				render(false);
+				last = 0;
+			}
 		}
 		const kick = () => {
-			if (!frame && lens.isConnected) frame = requestAnimationFrame(tick);
+			if (!frame && lens.isConnected && group.offsetParent !== null) frame = requestAnimationFrame(tick);
 		};
 
 		function sync() {
+			if (!group.isConnected || group.offsetParent === null) {
+				if (syncFrame) {
+					cancelAnimationFrame(syncFrame);
+					syncFrame = 0;
+				}
+				if (frame) {
+					cancelAnimationFrame(frame);
+					frame = 0;
+				}
+				syncRetries = 0;
+				last = 0;
+				return;
+			}
 			const index = selected();
 			if (index < 0) return;
 			const next = box(buttons[index]);
-			if (!next.w) return requestAnimationFrame(sync); // not laid out yet
+			if (!next.w) {
+				if (syncRetries < 6 && !syncFrame) {
+					syncRetries++;
+					syncFrame = requestAnimationFrame(() => {
+						syncFrame = 0;
+						sync();
+					});
+				}
+				return;
+			}
+			syncRetries = 0;
 			const first = !base;
-			if (first || Math.abs(base.w - next.w) > 0.5 || Math.abs(base.h - next.h) > 0.5) {
+			if (first || Math.abs(base.h - next.h) > 0.5 || Math.abs(base.y - next.y) > 0.5) {
 				base = next;
 				for (const layer of layers) Object.assign(layer.style, { width: `${next.w}px`, height: `${next.h}px`, top: `${next.y}px` });
-				optics(next.w, next.h);
 			}
 			goal = next;
 			if (first || motion.matches) {
+				base = next;
+				for (const layer of layers) Object.assign(layer.style, { width: `${next.w}px`, height: `${next.h}px`, top: `${next.y}px` });
 				x.x = next.x;
 				w.x = next.w;
-				x.v = w.v = 0;
-				render();
+				x.v = w.v = open.x = open.v = 0;
+				render(false);
 				return;
 			}
 			kick();
@@ -3215,18 +3450,33 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 					syncValues();
 					onUpdate();
 				});
+				let rafPending = 0;
+				let pendingVal = null;
 				input.addEventListener("input", () => {
-					safe(() => setGlassPref(key, Number(input.value)));
-					readout.textContent = format(glassPrefs()[key]);
-					onUpdate();
+					const val = Number(input.value);
+					readout.textContent = format(val);
+					pendingVal = val;
+					if (!rafPending) {
+						rafPending = requestAnimationFrame(() => {
+							rafPending = 0;
+							if (pendingVal === null) return;
+							const v = pendingVal;
+							pendingVal = null;
+							safe(() => setGlassPref(key, v));
+							onUpdate();
+						});
+					}
 				});
 				row.append(head, input);
 				node.append(row);
 				sliderSyncers.push(() => {
 					const v = glassPrefs()[key];
-					input.value = String(v);
-					readout.textContent = format(v);
-					title.title = `${hint} Double-click to reset to ${format(profileDefault(key))}.`;
+					const vStr = String(v);
+					if (input.value !== vStr) input.value = vStr;
+					const text = format(v);
+					if (readout.textContent !== text) readout.textContent = text;
+					const nextTitle = `${hint} Double-click to reset to ${format(profileDefault(key))}.`;
+					if (title.title !== nextTitle) title.title = nextTitle;
 				});
 			}
 			const resetBtn = el("button", "lm-glass-reset-btn", RESET_LABELS[mode] || "Reset");
@@ -3481,11 +3731,13 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				const impact = estimatePerformanceImpact(prefsOverride, cfgOverride, bgOverride);
 				for (const item of cards) {
 					const v = impact[item.key];
-					item.val.textContent = v > 0 ? `+${v}%` : `${v}%`;
+					const valStr = v > 0 ? `+${v}%` : `${v}%`;
+					if (item.val.textContent !== valStr) item.val.textContent = valStr;
 					const tone = v === 0 ? "neutral" : (item.higherIsBetter ? v > 0 : v < 0) ? "gain" : "loss";
-					item.card.dataset.tone = tone;
+					if (item.card.dataset.tone !== tone) item.card.dataset.tone = tone;
 				}
-				note.textContent = noteText || defaultNote;
+				const nextNote = noteText || defaultNote;
+				if (note.textContent !== nextNote) note.textContent = nextNote;
 			},
 		};
 	}
@@ -3670,12 +3922,21 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		nav.append(backBtn, titleWrap, navActions);
 
 		const impactHud = createImpactHud(el);
+		const jumpRow = el("div", "lm-custom-jump-row");
 		const jumpBar = el("div", "lm-custom-jump");
-		header.append(nav, impactHud.node, jumpBar);
+		const expandAllBtn = el("button", "lm-glass-reset-btn lm-custom-expand-all", "Expand All");
+		expandAllBtn.type = "button";
+		expandAllBtn.title = "Expand or collapse all Custom Settings sections.";
+		jumpRow.append(jumpBar, expandAllBtn);
+		header.append(nav, impactHud.node, jumpRow);
 
-		// ---- Scrollable full controls body ----
+		// ---- Body: sticky shared live preview on left + scrollable full controls on right ----
+		const body = el("div", "lm-custom-body");
+		const previewSlot = el("div", "lm-custom-preview-slot");
 		const scroll = el("div", "lm-custom-scroll");
+		body.append(previewSlot, scroll);
 		const syncers = [];
+		const allSections = [];
 
 		// Quick preset copier bar
 		const presetBar = el("div", "lm-custom-presets");
@@ -3695,21 +3956,157 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		presetBar.append(presetBtns);
 		scroll.append(presetBar);
 
-		const addSection = (heading, subtitle, shortLabel) => {
-			const sec = el("div", "lm-custom-section");
-			const head = el("div", "lm-custom-section-head");
-			head.append(el("h3", "lm-custom-section-title", heading));
-			if (subtitle) head.append(el("span", "lm-custom-section-sub", subtitle));
-			const body = el("div", "lm-custom-section-body");
-			sec.append(head, body);
-			scroll.append(sec);
-			if (shortLabel) {
-				const pill = el("button", "lm-custom-jump-btn", shortLabel);
-				pill.type = "button";
-				pill.addEventListener("click", () => sec.scrollIntoView({ behavior: "smooth", block: "start" }));
-				jumpBar.append(pill);
+		const syncExpandAllBtn = () => {
+			if (!allSections.length) return;
+			const openCount = allSections.filter((s) => s.isOpen()).length;
+			const mostlyOpen = openCount >= Math.ceil(allSections.length * 0.7);
+			expandAllBtn.textContent = mostlyOpen ? "Collapse All" : "Expand All";
+			expandAllBtn.dataset.open = mostlyOpen ? "1" : "0";
+		};
+
+		expandAllBtn.addEventListener("click", () => {
+			const openCount = allSections.filter((s) => s.isOpen()).length;
+			const expand = openCount < Math.ceil(allSections.length * 0.7);
+			for (const s of allSections) {
+				s.setOpen(expand);
+				if (expand) {
+					for (const sub of s.subsections) sub.setOpen(true);
+				}
 			}
-			return body;
+			syncExpandAllBtn();
+		});
+
+		const addSection = (heading, subtitle, shortLabel, opts = {}) => {
+			const sec = el("div", "lm-custom-section");
+			const toggleBtn = el("button", "lm-custom-section-toggle");
+			toggleBtn.type = "button";
+			const meta = el("div", "lm-custom-section-meta");
+			const topRow = el("div", "lm-custom-section-top");
+			topRow.append(el("h3", "lm-custom-section-title", heading));
+			const activePill = el("span", "lm-custom-active-pill", opts.activeLabel || "Active");
+			activePill.hidden = true;
+			topRow.append(activePill);
+			meta.append(topRow);
+			if (subtitle) meta.append(el("span", "lm-custom-section-sub", subtitle));
+			const chev = el("span", "lm-custom-section-chevron");
+			chev.innerHTML = CHEVRON_ICON;
+			toggleBtn.append(meta, chev);
+
+			const secBody = el("div", "lm-custom-section-body");
+			sec.append(toggleBtn, secBody);
+			scroll.append(sec);
+
+			let open = opts.defaultOpen !== undefined ? !!opts.defaultOpen : false;
+			const subsections = [];
+			const applyOpen = () => {
+				secBody.hidden = !open;
+				toggleBtn.setAttribute("aria-expanded", String(open));
+				sec.classList.toggle("is-open", open);
+			};
+			const setOpen = (next) => {
+				open = !!next;
+				applyOpen();
+			};
+			applyOpen();
+
+			toggleBtn.addEventListener("click", () => {
+				setOpen(!open);
+				syncExpandAllBtn();
+			});
+
+			let jumpPill = null;
+			if (shortLabel) {
+				jumpPill = el("button", "lm-custom-jump-btn", shortLabel);
+				jumpPill.type = "button";
+				jumpPill.addEventListener("click", () => {
+					setOpen(true);
+					if (subsections.length && !subsections.some((sub) => sub.isOpen())) {
+						const activeSub = subsections.find((sub) => sub.isActive?.()) || subsections[0];
+						activeSub.setOpen(true);
+					}
+					syncExpandAllBtn();
+					requestAnimationFrame(() => {
+						if (!sec.isConnected || !scroll.isConnected) return;
+						const top = scroll.scrollTop + sec.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 4;
+						scroll.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+					});
+				});
+				jumpBar.append(jumpPill);
+			}
+
+			const secObj = {
+				id: opts.id || shortLabel || heading,
+				sec,
+				body: secBody,
+				subsections,
+				isOpen: () => open,
+				setOpen,
+				isActive: opts.isActive || null,
+				syncActive: () => {
+					const active = !!(opts.isActive && opts.isActive());
+					sec.classList.toggle("is-active-section", active);
+					activePill.hidden = !active;
+					if (jumpPill) jumpPill.classList.toggle("is-active-jump", active);
+				},
+			};
+			allSections.push(secObj);
+			if (opts.isActive) syncers.push(secObj.syncActive);
+			return secObj;
+		};
+
+		const addSubsection = (parentSection, subTitle, subSubtitle, opts = {}) => {
+			const card = el("div", "lm-custom-subcard");
+			const headBtn = el("button", "lm-custom-subcard-toggle");
+			headBtn.type = "button";
+			const meta = el("div", "lm-custom-subcard-meta");
+			const titleRow = el("div", "lm-custom-subcard-title-row");
+			titleRow.append(el("span", "lm-custom-subcard-title", subTitle));
+			const activePill = el("span", "lm-custom-active-pill", opts.activeLabel || "Active");
+			activePill.hidden = true;
+			titleRow.append(activePill);
+			meta.append(titleRow);
+			if (subSubtitle) meta.append(el("span", "lm-custom-subcard-sub", subSubtitle));
+			const chev = el("span", "lm-custom-section-chevron");
+			chev.innerHTML = CHEVRON_ICON;
+			headBtn.append(meta, chev);
+
+			const subBody = el("div", "lm-custom-subcard-body");
+			card.append(headBtn, subBody);
+			parentSection.body.append(card);
+
+			let open = opts.defaultOpen !== undefined ? !!opts.defaultOpen : true;
+			const applyOpen = () => {
+				subBody.hidden = !open;
+				headBtn.setAttribute("aria-expanded", String(open));
+				card.classList.toggle("is-open", open);
+			};
+			const setOpen = (next) => {
+				open = !!next;
+				applyOpen();
+			};
+			applyOpen();
+
+			headBtn.addEventListener("click", () => {
+				setOpen(!open);
+			});
+
+			const subObj = {
+				id: opts.id || subTitle,
+				card,
+				body: subBody,
+				isOpen: () => open,
+				setOpen,
+				isActive: opts.isActive || null,
+			};
+			parentSection.subsections.push(subObj);
+			if (opts.isActive) {
+				syncers.push(() => {
+					const active = !!opts.isActive();
+					card.classList.toggle("is-active-material", active);
+					activePill.hidden = !active;
+				});
+			}
+			return subObj;
 		};
 
 		const addColorPicker = (parent, label, desc, getVal, setVal, getDefault) => {
@@ -3727,19 +4124,33 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				safe(() => setVal(getDefault()));
 				onUpdate();
 			});
+			let colorRaf = 0;
+			let pendingColor = null;
 			input.addEventListener("input", () => {
-				safe(() => setVal(input.value));
-				hexText.textContent = String(getVal()).toUpperCase();
-				onUpdate();
+				const v = String(input.value);
+				hexText.textContent = v.toUpperCase();
+				pendingColor = v;
+				if (!colorRaf) {
+					colorRaf = requestAnimationFrame(() => {
+						colorRaf = 0;
+						if (pendingColor === null) return;
+						const c = pendingColor;
+						pendingColor = null;
+						safe(() => setVal(c));
+						onUpdate();
+					});
+				}
 			});
 			right.append(hexText, input);
 			item.append(info, right);
 			parent.append(item);
 			syncers.push(() => {
 				const v = String(getVal() || getDefault());
-				input.value = v;
-				hexText.textContent = v.toUpperCase();
-				title.title = `${desc || label} Double-click to reset to ${String(getDefault()).toUpperCase()}.`;
+				if (input.value !== v) input.value = v;
+				const upper = v.toUpperCase();
+				if (hexText.textContent !== upper) hexText.textContent = upper;
+				const nextTitle = `${desc || label} Double-click to reset to ${String(getDefault()).toUpperCase()}.`;
+				if (title.title !== nextTitle) title.title = nextTitle;
 			});
 			return { item, input };
 		};
@@ -3749,7 +4160,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const info = el("div", "lm-custom-item-info");
 			info.append(el("span", "lm-custom-item-name", label));
 			if (desc) info.append(el("span", "lm-custom-item-desc", desc));
-			const seg = el("div", "lm-segmented lm-custom-seg");
+			const seg = el("div", options.length >= 5 ? "lm-segmented lm-custom-seg lm-segmented-auto" : "lm-segmented lm-custom-seg");
 			seg.setAttribute("role", "radiogroup");
 			seg.setAttribute("aria-label", label);
 			const btns = options.map(([id, text]) => {
@@ -3767,7 +4178,10 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			parent.append(item);
 			syncers.push(() => {
 				const cur = getVal();
-				for (const [id, btn] of btns) btn.setAttribute("aria-checked", String(id === cur));
+				for (const [id, btn] of btns) {
+					const next = String(id === cur);
+					if (btn.getAttribute("aria-checked") !== next) btn.setAttribute("aria-checked", next);
+				}
 			});
 			return item;
 		};
@@ -3789,7 +4203,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			item.append(info, toggle);
 			parent.append(item);
 			syncers.push(() => {
-				toggle.setAttribute("aria-checked", String(!!getVal()));
+				const next = String(!!getVal());
+				if (toggle.getAttribute("aria-checked") !== next) toggle.setAttribute("aria-checked", next);
 			});
 			return item;
 		};
@@ -3810,205 +4225,79 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				safe(() => setVal(getDefault()));
 				onUpdate();
 			});
+			let sliderRaf = 0;
+			let pendingSlider = null;
 			input.addEventListener("input", () => {
-				safe(() => setVal(Number(input.value)));
-				readout.textContent = format(getVal());
-				onUpdate();
+				const v = Number(input.value);
+				readout.textContent = format(v);
+				pendingSlider = v;
+				if (!sliderRaf) {
+					sliderRaf = requestAnimationFrame(() => {
+						sliderRaf = 0;
+						if (pendingSlider === null) return;
+						const val = pendingSlider;
+						pendingSlider = null;
+						safe(() => setVal(val));
+						onUpdate();
+					});
+				}
 			});
 			row.append(head, input);
 			if (desc) row.append(el("span", "lm-custom-item-desc", desc));
 			parent.append(row);
 			syncers.push(() => {
 				const v = getVal();
-				input.value = String(v);
-				readout.textContent = format(v);
+				const vStr = String(v);
+				if (input.value !== vStr) input.value = vStr;
+				const text = format(v);
+				if (readout.textContent !== text) readout.textContent = text;
 				const defStr = format(getDefault());
-				title.title = `${desc || label} Double-click to reset to ${defStr}.`;
+				const nextTitle = `${desc || label} Double-click to reset to ${defStr}.`;
+				if (title.title !== nextTitle) title.title = nextTitle;
 			});
 			return { row, input };
 		};
 
-		// Section 1: Power, Battery & Focus Automation
-		const powerSec = addSection("Power, Battery & Focus", "Control how LiquidMusic reacts when unplugged, unfocused, or minimized", "Power");
-		addSegmented(
-			powerSec,
-			"On Battery (Unplugged)",
-			"What happens automatically when your laptop runs on battery power.",
-			[["play", "Keep Playing"], ["freeze", "Freeze Motion"], ["static", "Static Blur"]],
-			() => eng().onBatteryAction,
-			(v) => setCustomEnginePref("onBatteryAction", v),
-		);
-		addSegmented(
-			powerSec,
-			"When Window Unfocused",
-			"Behavior while Spotify is behind another app.",
-			[["play", "Keep Playing"], ["pause", "Pause Motion"], ["unload", "Unload Video"]],
-			() => eng().unfocusedAction,
-			(v) => setCustomEnginePref("unfocusedAction", v),
-		);
-		addToggle(
-			powerSec,
-			"Deep Sleep When Minimized",
-			"Frees VP9 video decoders, MSE buffers, WebGL Kawarp, and audio analysis while minimized.",
-			() => eng().deepSleepMinimized,
-			(v) => setCustomEnginePref("deepSleepMinimized", v),
-		);
-		const delaySlider = addSlider(
-			powerSec,
-			"Minimize Release Delay",
-			"How long to wait after minimizing before releasing memory (0s = instant).",
-			0, 30, 1,
-			() => eng().hiddenReleaseSec,
-			(v) => setCustomEnginePref("hiddenReleaseSec", v),
-			(v) => (v === 0 ? "Instant (0s)" : `${v}s`),
-			() => PERF_ENGINE_DEFAULTS.custom.hiddenReleaseSec,
-		);
-		syncers.push(() => {
-			delaySlider.row.classList.toggle("is-disabled", !eng().deepSleepMinimized);
-			delaySlider.input.disabled = !eng().deepSleepMinimized;
-		});
-		addToggle(
-			powerSec,
-			"Pause Motion When Music Paused",
-			"Freezes Canvas video & Visualizer and slows Kawarp drift whenever playback is paused.",
-			() => eng().pauseOnTrackPause,
-			(v) => setCustomEnginePref("pauseOnTrackPause", v),
-		);
+		const currentBg = () => eng().bgMode || backgroundMode();
 
-		// Section 2: Background Engine
-		const bgSec = addSection("Background Engine", "Tune Classic Blur, WebGL Kawarp shader, Canvas/Motion Artwork, and Visualizer internals", "Background");
+		// Section 1: Backdrop Mode & Global Throttle
+		const backdropSec = addSection(
+			"Backdrop Mode & Throttle",
+			"Choose the active background renderer and global motion throttle for this power profile",
+			"Backdrop",
+			{ id: "backdrop", defaultOpen: true },
+		);
 		addSegmented(
-			bgSec,
+			backdropSec.body,
 			"Background Mode",
 			"Active backdrop renderer for this Custom power profile.",
 			BG_MODES,
-			() => eng().bgMode || backgroundMode(),
+			currentBg,
 			(m) => setCustomBgMode(m, editSlot),
 		);
-		const customBgAlert = createStatusAlert(
-			el,
-			() => eng().bgMode || backgroundMode(),
-			(m) => setCustomBgMode(m, editSlot),
-			onUpdate,
-		);
-		bgSec.append(customBgAlert.node);
+		const customBgAlert = createStatusAlert(el, currentBg, (m) => setCustomBgMode(m, editSlot), onUpdate);
+		backdropSec.body.append(customBgAlert.node);
 		syncers.push(customBgAlert.sync);
 		addSegmented(
-			bgSec,
+			backdropSec.body,
 			"Heavy Backgrounds Override",
-			"Global throttle for Canvas, Visualizer, and Kawarp animation.",
+			"Global throttle applied across Canvas, Visualizer, and Kawarp animation.",
 			[["enabled", "Enabled"], ["freeze", "Freeze Frame"], ["static", "Static Blur"]],
 			() => eng().heavyBgMode,
 			(v) => setCustomEnginePref("heavyBgMode", v),
 		);
-		addToggle(
-			bgSec,
-			"WebGL Kawarp Engine",
-			"Enables the fluid WebGL shader for Fluid/Animated modes and Canvas fallback. Off uses CSS Blur (0 MB WebGL).",
-			() => eng().kawarpEnabled,
-			(v) => setCustomEnginePref("kawarpEnabled", v),
+
+		// Section 2: Classic Blur Backdrop
+		const classicSec = addSection(
+			"Classic Blur Backdrop",
+			"Static CSS artwork blur, saturation, and contrast veil (also used as fallback)",
+			"Blur",
+			{ id: "classic", isActive: () => currentBg() === "classic" },
 		);
 		addSlider(
-			bgSec,
-			"Kawarp Resolution",
-			"WebGL canvas render scale relative to window size (25% is sharp after blur).",
-			15, 60, 5,
-			() => eng().kawarpScale,
-			(v) => setCustomEnginePref("kawarpScale", v),
-			(v) => `${v}%`,
-			() => PERF_ENGINE_DEFAULTS.custom.kawarpScale,
-		);
-		addSlider(
-			bgSec,
-			"Kawarp Frame Rate Cap",
-			"Target FPS for the Animated WebGL shader loop.",
-			5, 60, 5,
-			() => eng().kawarpFps,
-			(v) => setCustomEnginePref("kawarpFps", v),
-			(v) => `${v} fps`,
-			() => PERF_ENGINE_DEFAULTS.custom.kawarpFps,
-		);
-		addToggle(
-			bgSec,
-			"Kawarp Audio Reactivity",
-			"Fetches Spotify audio analysis so Animated speed reacts to tempo, loudness, and beats.",
-			() => eng().kawarpAudioReactive,
-			(v) => setCustomEnginePref("kawarpAudioReactive", v),
-		);
-		addSlider(
-			bgSec,
-			"Kawarp Warp Intensity",
-			"Strength of the organic fluid distortion shader.",
-			0, 100, 5,
-			() => eng().kawarpWarpIntensity,
-			(v) => setCustomEnginePref("kawarpWarpIntensity", v),
-			(v) => `${v}%`,
-			() => THEME_CUSTOM_DEFAULTS.kawarpWarpIntensity,
-		);
-		addSlider(
-			bgSec,
-			"Kawarp Blur Passes",
-			"Multi-pass Kawase blur count on album artwork inside WebGL (lower = sharper & lighter).",
-			0, 24, 1,
-			() => eng().kawarpBlurPasses,
-			(v) => setCustomEnginePref("kawarpBlurPasses", v),
-			(v) => `${v} passes`,
-			() => THEME_CUSTOM_DEFAULTS.kawarpBlurPasses,
-		);
-		addSlider(
-			bgSec,
-			"Kawarp Saturation",
-			"Colour vibrancy of the WebGL Fluid / Animated shader.",
-			50, 300, 10,
-			() => eng().kawarpSaturation,
-			(v) => setCustomEnginePref("kawarpSaturation", v),
-			(v) => `${v}%`,
-			() => THEME_CUSTOM_DEFAULTS.kawarpSaturation,
-		);
-		addSlider(
-			bgSec,
-			"Kawarp Animation Speed",
-			"Speed multiplier for Fluid / Animated motion.",
-			10, 300, 10,
-			() => eng().kawarpSpeedMul,
-			(v) => setCustomEnginePref("kawarpSpeedMul", v),
-			(v) => `${v}%`,
-			() => THEME_CUSTOM_DEFAULTS.kawarpSpeedMul,
-		);
-		addSlider(
-			bgSec,
-			"Kawarp Anti-Banding Dither",
-			"Subtle shader noise preventing colour banding in dark gradients.",
-			0, 0.03, 0.002,
-			() => eng().kawarpDithering,
-			(v) => setCustomEnginePref("kawarpDithering", v),
-			(v) => Number(v).toFixed(3),
-			() => THEME_CUSTOM_DEFAULTS.kawarpDithering,
-		);
-		addSlider(
-			bgSec,
-			"Kawarp Zoom / Scale",
-			"Scale factor of the warped backdrop.",
-			50, 200, 5,
-			() => eng().kawarpZoom,
-			(v) => setCustomEnginePref("kawarpZoom", v),
-			(v) => `${v}%`,
-			() => THEME_CUSTOM_DEFAULTS.kawarpZoom,
-		);
-		addSlider(
-			bgSec,
-			"Kawarp Crossfade Duration",
-			"How long track artwork transitions take in Fluid / Animated mode.",
-			0, 2500, 100,
-			() => eng().kawarpTransitionMs,
-			(v) => setCustomEnginePref("kawarpTransitionMs", v),
-			(v) => `${v} ms`,
-			() => THEME_CUSTOM_DEFAULTS.kawarpTransitionMs,
-		);
-		addSlider(
-			bgSec,
-			"Classic Backdrop Blur",
-			"Blur radius for the static CSS Blur backdrop (and fallback).",
+			classicSec.body,
+			"Blur Radius",
+			"Blur radius for the static CSS Blur backdrop.",
 			0, 120, 2,
 			() => eng().classicBlur,
 			(v) => setCustomEnginePref("classicBlur", v),
@@ -4016,9 +4305,9 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => THEME_CUSTOM_DEFAULTS.classicBlur,
 		);
 		addSlider(
-			bgSec,
-			"Classic Backdrop Saturation",
-			"Colour saturation for the static CSS Blur backdrop.",
+			classicSec.body,
+			"Colour Saturation",
+			"Colour vibrancy for the static CSS Blur backdrop.",
 			50, 300, 10,
 			() => eng().classicSaturation,
 			(v) => setCustomEnginePref("classicSaturation", v),
@@ -4026,7 +4315,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => THEME_CUSTOM_DEFAULTS.classicSaturation,
 		);
 		addSlider(
-			bgSec,
+			classicSec.body,
 			"Backdrop Scrim Darkness",
 			"Overall dark/light veil over the Classic Blur backdrop.",
 			0, 85, 5,
@@ -4035,48 +4324,141 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			(v) => `${v}%`,
 			() => THEME_CUSTOM_DEFAULTS.backdropScrim,
 		);
-		addSegmented(
-			bgSec,
-			"Canvas Video Resolution",
-			"Highest picks the maximum resolution & bitrate available in Spotify's manifest. Auto uses 480p when blurred ≥ 10px.",
-			[["max", "Highest"], ["auto", "Auto"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["360", "360p"]],
-			() => eng().canvasQuality,
-			(v) => setCustomEnginePref("canvasQuality", v),
+
+		// Section 3: Fluid & Animated (Kawarp WebGL)
+		const kawarpSec = addSection(
+			"Fluid & Animated (Kawarp)",
+			"WebGL fluid artwork warp engine, framerate, resolution, and shader appearance",
+			"Kawarp",
+			{ id: "kawarp", isActive: () => currentBg() === "static" || currentBg() === "animated" },
+		);
+		addToggle(
+			kawarpSec.body,
+			"WebGL Kawarp Engine",
+			"Enables the fluid WebGL shader for Fluid/Animated modes and Canvas fallback. Off uses CSS Blur (0 MB WebGL).",
+			() => eng().kawarpEnabled,
+			(v) => setCustomEnginePref("kawarpEnabled", v),
+		);
+		const kawarpPerfSub = addSubsection(kawarpSec, "Performance & Reactivity", "Render scale, FPS limit, and audio-reactive animation", {
+			id: "kawarpPerf",
+			defaultOpen: true,
+		});
+		addSlider(
+			kawarpPerfSub.body,
+			"Render Resolution Scale",
+			"WebGL canvas scale relative to window size (25% stays sharp after blur).",
+			15, 60, 5,
+			() => eng().kawarpScale,
+			(v) => setCustomEnginePref("kawarpScale", v),
+			(v) => `${v}%`,
+			() => PERF_ENGINE_DEFAULTS.custom.kawarpScale,
 		);
 		addSlider(
-			bgSec,
-			"Canvas Video FPS Cap",
-			"Limits how often the blurred Canvas video repaints on screen (Native = full source framerate, 0 JS overhead).",
-			0, 60, 5,
-			() => eng().canvasFps,
-			(v) => setCustomEnginePref("canvasFps", v),
-			(v) => (v === 0 ? "Native (Max)" : `${v} fps`),
-			() => PERF_ENGINE_DEFAULTS.custom.canvasFps,
+			kawarpPerfSub.body,
+			"Frame Rate Cap",
+			"Target FPS for the Animated WebGL shader loop.",
+			5, 60, 5,
+			() => eng().kawarpFps,
+			(v) => setCustomEnginePref("kawarpFps", v),
+			(v) => `${v} fps`,
+			() => PERF_ENGINE_DEFAULTS.custom.kawarpFps,
 		);
 		addToggle(
-			bgSec,
-			"Motion Artwork Fallback",
-			"Fetches animated album art when a track has no Spotify Canvas.",
-			() => eng().motionArtworkEnabled,
-			(v) => setCustomEnginePref("motionArtworkEnabled", v),
+			kawarpPerfSub.body,
+			"Audio Reactivity",
+			"Fetches Spotify audio analysis so Animated speed reacts to tempo, loudness, and beats.",
+			() => eng().kawarpAudioReactive,
+			(v) => setCustomEnginePref("kawarpAudioReactive", v),
 		);
-		addToggle(
-			bgSec,
-			"Suppress Right-Sidebar Duplicate Canvas",
-			"Pauses the Now Playing sidebar's second Canvas video to avoid double VP9 decoding.",
-			() => eng().suppressSidebarCanvas,
-			(v) => setCustomEnginePref("suppressSidebarCanvas", v),
-		);
-		addToggle(
-			bgSec,
-			"Canvas Blur Downscaling",
-			"Applies blur on a 12.5%–50% box before GPU upscaling (cuts blur GPU work up to 64×).",
-			() => eng().canvasDownscaleBlur,
-			(v) => setCustomEnginePref("canvasDownscaleBlur", v),
+		const kawarpLookSub = addSubsection(kawarpSec, "Shader Look & Motion", "Warp strength, blur passes, saturation, zoom, and crossfades", {
+			id: "kawarpLook",
+			defaultOpen: false,
+		});
+		addSlider(
+			kawarpLookSub.body,
+			"Warp Intensity",
+			"Strength of the organic fluid distortion shader.",
+			0, 100, 5,
+			() => eng().kawarpWarpIntensity,
+			(v) => setCustomEnginePref("kawarpWarpIntensity", v),
+			(v) => `${v}%`,
+			() => THEME_CUSTOM_DEFAULTS.kawarpWarpIntensity,
 		);
 		addSlider(
-			bgSec,
-			"Canvas Blur",
+			kawarpLookSub.body,
+			"Kawase Blur Passes",
+			"Multi-pass blur count inside WebGL (lower = sharper & lighter).",
+			0, 24, 1,
+			() => eng().kawarpBlurPasses,
+			(v) => setCustomEnginePref("kawarpBlurPasses", v),
+			(v) => `${v} passes`,
+			() => THEME_CUSTOM_DEFAULTS.kawarpBlurPasses,
+		);
+		addSlider(
+			kawarpLookSub.body,
+			"Colour Saturation",
+			"Colour vibrancy of the WebGL Fluid / Animated shader.",
+			50, 300, 10,
+			() => eng().kawarpSaturation,
+			(v) => setCustomEnginePref("kawarpSaturation", v),
+			(v) => `${v}%`,
+			() => THEME_CUSTOM_DEFAULTS.kawarpSaturation,
+		);
+		addSlider(
+			kawarpLookSub.body,
+			"Animation Speed",
+			"Speed multiplier for Fluid / Animated motion.",
+			10, 300, 10,
+			() => eng().kawarpSpeedMul,
+			(v) => setCustomEnginePref("kawarpSpeedMul", v),
+			(v) => `${v}%`,
+			() => THEME_CUSTOM_DEFAULTS.kawarpSpeedMul,
+		);
+		addSlider(
+			kawarpLookSub.body,
+			"Zoom / Scale",
+			"Scale factor of the warped backdrop.",
+			50, 200, 5,
+			() => eng().kawarpZoom,
+			(v) => setCustomEnginePref("kawarpZoom", v),
+			(v) => `${v}%`,
+			() => THEME_CUSTOM_DEFAULTS.kawarpZoom,
+		);
+		addSlider(
+			kawarpLookSub.body,
+			"Anti-Banding Dither",
+			"Subtle shader noise preventing colour banding in dark gradients.",
+			0, 0.03, 0.002,
+			() => eng().kawarpDithering,
+			(v) => setCustomEnginePref("kawarpDithering", v),
+			(v) => Number(v).toFixed(3),
+			() => THEME_CUSTOM_DEFAULTS.kawarpDithering,
+		);
+		addSlider(
+			kawarpLookSub.body,
+			"Track Crossfade Duration",
+			"How long artwork transitions take in Fluid / Animated mode.",
+			0, 2500, 100,
+			() => eng().kawarpTransitionMs,
+			(v) => setCustomEnginePref("kawarpTransitionMs", v),
+			(v) => `${v} ms`,
+			() => THEME_CUSTOM_DEFAULTS.kawarpTransitionMs,
+		);
+
+		// Section 4: Canvas & Motion Artwork
+		const canvasSec = addSection(
+			"Canvas & Motion Artwork",
+			"Spotify Canvas & animated cover video look, resolution, FPS, and RAM cache",
+			"Canvas",
+			{ id: "canvas", isActive: () => currentBg() === "canvas" },
+		);
+		const canvasLookSub = addSubsection(canvasSec, "Video Appearance", "Blur, darkness veil, saturation, edge zoom, and crossfade", {
+			id: "canvasLook",
+			defaultOpen: true,
+		});
+		addSlider(
+			canvasLookSub.body,
+			"Video Blur",
 			"Blur radius on Canvas / Motion Artwork background video.",
 			0, 60, 1,
 			() => Math.round(eng().canvasBlur),
@@ -4085,8 +4467,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => slotDefault("canvasBlur"),
 		);
 		addSlider(
-			bgSec,
-			"Canvas Dim",
+			canvasLookSub.body,
+			"Video Dim",
 			"Darkness overlay over Canvas video for text contrast.",
 			0, 0.85, 0.05,
 			() => Math.round(eng().canvasDim * 100) / 100,
@@ -4095,8 +4477,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => slotDefault("canvasDim"),
 		);
 		addSlider(
-			bgSec,
-			"Canvas Saturation",
+			canvasLookSub.body,
+			"Video Saturation",
 			"Colour vibrancy applied to Canvas / Motion Artwork video.",
 			50, 200, 5,
 			() => eng().canvasSaturation,
@@ -4105,8 +4487,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => THEME_CUSTOM_DEFAULTS.canvasSaturation,
 		);
 		addSlider(
-			bgSec,
-			"Canvas Blur Overscan Zoom",
+			canvasLookSub.body,
+			"Blur Overscan Zoom",
 			"Edge zoom multiplier per px of blur to hide blurred borders (0 = no zoom).",
 			0, 0.01, 0.001,
 			() => eng().canvasOverscan,
@@ -4115,8 +4497,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => THEME_CUSTOM_DEFAULTS.canvasOverscan,
 		);
 		addSlider(
-			bgSec,
-			"Canvas Crossfade Duration",
+			canvasLookSub.body,
+			"Track Crossfade Duration",
 			"Fade transition speed when switching between Canvas tracks.",
 			0, 1500, 100,
 			() => eng().canvasFadeMs,
@@ -4124,16 +4506,91 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			(v) => `${v} ms`,
 			() => THEME_CUSTOM_DEFAULTS.canvasFadeMs,
 		);
+		const canvasPlaySub = addSubsection(canvasSec, "Playback & Quality", "Stream resolution, frame rate cap, fallback, and GPU downscaling", {
+			id: "canvasPlay",
+			defaultOpen: false,
+		});
 		addSegmented(
-			bgSec,
+			canvasPlaySub.body,
+			"Video Resolution",
+			"Highest picks the maximum resolution & bitrate in Spotify's manifest. Auto uses 480p when blurred ≥ 10px.",
+			[["max", "Highest"], ["auto", "Auto"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["360", "360p"]],
+			() => eng().canvasQuality,
+			(v) => setCustomEnginePref("canvasQuality", v),
+		);
+		addSlider(
+			canvasPlaySub.body,
+			"Video FPS Cap",
+			"Limits how often blurred Canvas repaints on screen (Native = full framerate, 0 JS overhead).",
+			0, 60, 5,
+			() => eng().canvasFps,
+			(v) => setCustomEnginePref("canvasFps", v),
+			(v) => (v === 0 ? "Native (Max)" : `${v} fps`),
+			() => PERF_ENGINE_DEFAULTS.custom.canvasFps,
+		);
+		addToggle(
+			canvasPlaySub.body,
+			"Motion Artwork Fallback",
+			"Fetches animated album art when a track has no Spotify Canvas.",
+			() => eng().motionArtworkEnabled,
+			(v) => setCustomEnginePref("motionArtworkEnabled", v),
+		);
+		addToggle(
+			canvasPlaySub.body,
+			"Suppress Right-Sidebar Duplicate Canvas",
+			"Pauses the Now Playing sidebar's second Canvas video to avoid double VP9 decoding.",
+			() => eng().suppressSidebarCanvas,
+			(v) => setCustomEnginePref("suppressSidebarCanvas", v),
+		);
+		addToggle(
+			canvasPlaySub.body,
+			"Canvas Blur Downscaling",
+			"Applies blur on a 12.5%–50% box before GPU upscaling (cuts blur GPU work up to 64×).",
+			() => eng().canvasDownscaleBlur,
+			(v) => setCustomEnginePref("canvasDownscaleBlur", v),
+		);
+		const canvasMemSub = addSubsection(canvasSec, "Video Memory & Caching", "Cap how many Canvas tracks and MBs stay cached in RAM", {
+			id: "canvasMem",
+			defaultOpen: false,
+		});
+		addSlider(
+			canvasMemSub.body,
+			"Track Cache Limit",
+			"Maximum recently played Canvas videos kept in memory (0 = disable cache).",
+			0, 12, 1,
+			() => eng().canvasCacheTracks,
+			(v) => setCustomEnginePref("canvasCacheTracks", v),
+			(v) => (v === 0 ? "Off (0)" : `${v} tracks`),
+			() => PERF_ENGINE_DEFAULTS.custom.canvasCacheTracks,
+		);
+		addSlider(
+			canvasMemSub.body,
+			"Total Cache Memory Cap",
+			"Total RAM limit across cached Canvas buffers (0 = disable cache).",
+			0, 16, 1,
+			() => eng().canvasCacheMb,
+			(v) => setCustomEnginePref("canvasCacheMb", v),
+			(v) => (v === 0 ? "Off (0 MB)" : `${v} MB`),
+			() => PERF_ENGINE_DEFAULTS.custom.canvasCacheMb,
+		);
+
+		// Section 5: Visualizer (Vivy)
+		const vizSec = addSection(
+			"Visualizer (Vivy)",
+			"Audio-reactive preset, frame rate limit, and background darkness (synced with /visualizer)",
+			"Visualizer",
+			{ id: "visualizer", isActive: () => currentBg() === "visualizer" },
+		);
+		addSegmented(
+			vizSec.body,
 			"Visualizer Preset",
-			"Synced with vivy (knobs, colours, and picture sync from /visualizer).",
+			"Synced with vivy (knobs, colours, and picture sync live from /visualizer).",
 			VIVY_PRESETS,
 			vivyPreset,
 			setVivyPreset,
 		);
 		addSegmented(
-			bgSec,
+			vizSec.body,
 			"Visualizer Frame Rate",
 			"Frame rate cap synced directly with vivy.",
 			VIVY_FPS_OPTIONS,
@@ -4141,7 +4598,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			(v) => setVivyFps(Number(v)),
 		);
 		addSlider(
-			bgSec,
+			vizSec.body,
 			"Visualizer Darkness",
 			"Background brightness reduction for Visualizer mode (separate from Spicy Lyrics).",
 			0, 0.9, 0.01,
@@ -4151,57 +4608,38 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => slotDefault("vivyDim"),
 		);
 
-		// Section 3: Memory & Caches
-		const memSec = addSection("Memory & Caches", "Cap how much RAM cached Canvas videos can hold", "Memory");
-		addSlider(
-			memSec,
-			"Canvas Track Cache Limit",
-			"Maximum recently played Canvas videos kept in memory (0 = disable cache).",
-			0, 12, 1,
-			() => eng().canvasCacheTracks,
-			(v) => setCustomEnginePref("canvasCacheTracks", v),
-			(v) => (v === 0 ? "Off (0)" : `${v} tracks`),
-			() => PERF_ENGINE_DEFAULTS.custom.canvasCacheTracks,
+		// Section 6: Glass Materials & Blur
+		const glassSec = addSection(
+			"Glass Materials & Blur",
+			"Choose Frosted, Liquid Glass, or Clear and tune each material independently",
+			"Glass",
+			{ id: "glass", defaultOpen: true },
 		);
-		addSlider(
-			memSec,
-			"Canvas Memory Cap",
-			"Total RAM limit across cached Canvas buffers (0 = disable cache).",
-			0, 16, 1,
-			() => eng().canvasCacheMb,
-			(v) => setCustomEnginePref("canvasCacheMb", v),
-			(v) => (v === 0 ? "Off (0 MB)" : `${v} MB`),
-			() => PERF_ENGINE_DEFAULTS.custom.canvasCacheMb,
-		);
-
-		// Section 4: Glass & Compositor Effects
-		const glassSec = addSection("Glass & Compositor Effects", "Full control over Frosted, Liquid Glass, Clear, and backdrop-filter GPU targets", "Glass");
 		addSegmented(
-			glassSec,
+			glassSec.body,
 			"Glass Material",
-			"Active glass theme.",
+			"Active glass surface material.",
 			PANEL_MODES,
 			panelsMode,
 			(m) => setPanelsMode(m),
 		);
 		addToggle(
-			glassSec,
+			glassSec.body,
 			"Disable All Backdrop Blur (Zero GPU Blur)",
 			"Master switch forcing backdrop-filter: none on every panel, pill, sidebar, and menu.",
 			() => eng().disableAllBlur,
 			(v) => setCustomEnginePref("disableAllBlur", v),
 		);
 
-		const addGlassGroup = (modeId, groupTitle, specs) => {
-			const group = el("div", "lm-custom-subcard");
-			const head = el("div", "lm-custom-subcard-head");
-			head.append(el("span", "lm-custom-subcard-title", groupTitle));
-			const activePill = el("span", "lm-custom-active-pill", "Active");
-			head.append(activePill);
-			group.append(head);
+		const addGlassGroup = (modeId, groupTitle, groupSub, specs) => {
+			const sub = addSubsection(glassSec, groupTitle, groupSub, {
+				id: `glass-${modeId}`,
+				defaultOpen: panelsMode() === modeId,
+				isActive: () => panelsMode() === modeId,
+			});
 			for (const [key, label, min, max, step, format, hint] of specs) {
 				addSlider(
-					group,
+					sub.body,
 					label,
 					hint,
 					min, max, step,
@@ -4211,22 +4649,16 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 					() => slotDefault(key),
 				);
 			}
-			glassSec.append(group);
-			syncers.push(() => {
-				const isActive = panelsMode() === modeId;
-				group.classList.toggle("is-active-material", isActive);
-				activePill.hidden = !isActive;
-			});
 		};
 
-		addGlassGroup("glass", "Frosted Glass", [
+		addGlassGroup("glass", "Frosted Glass", "Tint opacity, blur strength, acrylic grain, and sidebar/middle blur", [
 			["frostTint", "Tint / Opacity", 10, 90, 1, (v) => `${Math.round(v)}%`, "Background opacity behind frosted panels and pills."],
 			["frostBlur", "Frost Blur", 0, 60, 1, (v) => `${Math.round(v)}px`, "Backdrop blur on playbar, toolbar, sticky headers, and menus."],
 			["frostGrain", "Acrylic Grain", 0, 100, 1, (v) => `${Math.round(v)}%`, "Matte Windows Acrylic micro-grain noise texture."],
 			["frostSidebarBlur", "Sidebar Blur", 0, 40, 1, (v) => `${Math.round(v)}px`, "Blur on left & right sidebars (0px saves ~100–200 MB GPU RAM)."],
 			["frostMainBlur", "Middle Panel Blur", 0, 40, 1, (v) => `${Math.round(v)}px`, "Blur on the center main view (0px saves GPU RAM)."],
 		]);
-		addGlassGroup("liquid", "Liquid Glass", [
+		addGlassGroup("liquid", "Liquid Glass", "Refraction rim, centre frost, specular gloss, hover swell, and panel blurs", [
 			["liquidTint", "Tint / Opacity", 0, 75, 1, (v) => `${Math.round(v)}%`, "How clear vs tinted the liquid panels and pills are."],
 			["liquidRefract", "Rim Refraction", 0, 100, 1, (v) => `${Math.round(v)}%`, "Curved edge SVG displacement lens magnification (0% removes SVG filters)."],
 			["liquidFrost", "Centre Frost", 0, 16, 0.5, (v) => `${v}px`, "Blur inside liquid pills (0px = water-clear)."],
@@ -4235,17 +4667,22 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			["liquidSidebarBlur", "Sidebar Blur", 0, 40, 1, (v) => `${Math.round(v)}px`, "Blur on left & right sidebars in Liquid Glass (Custom only; default 10px)."],
 			["liquidMainBlur", "Middle Panel Blur", 0, 30, 1, (v) => `${Math.round(v)}px`, "Blur on the center main view in Liquid Glass (Custom only; 0px saves GPU RAM)."],
 		]);
-		addGlassGroup("clear", "Clear", [
+		addGlassGroup("clear", "Clear", "Darkness tint, floating blur, and optional sidebar/middle panel blur", [
 			["clearTint", "Tint / Darkness", 0, 80, 1, (v) => `${Math.round(v)}%`, "Opacity across clear panels, playbar, toolbar, and sticky headers."],
 			["clearBlur", "Floating Blur", 0, 24, 1, (v) => `${Math.round(v)}px`, "Optional light blur on playbar, toolbar, and sticky bars."],
 			["clearSidebarBlur", "Sidebar Blur", 0, 24, 1, (v) => `${Math.round(v)}px`, "Optional blur on left & right sidebars in Clear mode (Custom only)."],
 			["clearMainBlur", "Middle Panel Blur", 0, 24, 1, (v) => `${Math.round(v)}px`, "Optional blur on the center main view in Clear mode (Custom only)."],
 		]);
 
-		// Section 5: Accent & Colour Engine
-		const colorSec = addSection("Accent & Colour Engine", "Dynamic album-art accent extraction, custom colour override, contrast, and playbar glow", "Colour");
+		// Section 7: Theme, Accent & Glow
+		const colorSec = addSection(
+			"Theme, Accent & Glow",
+			"Light/Dark appearance, artwork accent extraction, custom colour, contrast, and LCD wash",
+			"Colour",
+			{ id: "colour" },
+		);
 		addSegmented(
-			colorSec,
+			colorSec.body,
 			"Appearance Mode",
 			"Follows Spotify config, OS light/dark theme, or locks Dark / Light.",
 			APPEARANCE_MODES,
@@ -4256,14 +4693,14 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			},
 		);
 		addToggle(
-			colorSec,
+			colorSec.body,
 			"Dynamic Artwork Accent",
 			"Automatically extracts the accent colour from the playing album cover.",
 			() => eng().dynamicAccent,
 			(v) => setCustomEnginePref("dynamicAccent", v),
 		);
 		const accentPicker = addColorPicker(
-			colorSec,
+			colorSec.body,
 			"Custom Fixed Accent Colour",
 			"Used when Dynamic Artwork Accent is turned off.",
 			() => eng().customAccentHex,
@@ -4275,7 +4712,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			accentPicker.input.disabled = !!eng().dynamicAccent;
 		});
 		addSlider(
-			colorSec,
+			colorSec.body,
 			"Minimum Accent Contrast (WCAG)",
 			"Automatically lifts/darkens accent colours to maintain legibility on translucent glass.",
 			3, 7, 0.5,
@@ -4285,7 +4722,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => THEME_CUSTOM_DEFAULTS.accentMinContrast,
 		);
 		addSlider(
-			colorSec,
+			colorSec.body,
 			"Playbar LCD Ambient Glow",
 			"Intensity of the artwork colour wash behind the track title inside the playbar.",
 			0, 100, 5,
@@ -4295,11 +4732,20 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => THEME_CUSTOM_DEFAULTS.lcdGlowStrength,
 		);
 
-		// Section 6: Layout, Spacing & Corners
-		const layoutSec = addSection("Layout, Spacing & Corners", "Every panel gap, corner radius, pill height, toolbar height, and border thickness", "Layout");
+		// Section 8: Layout & Geometry
+		const layoutSec = addSection(
+			"Layout & Geometry",
+			"Player bar placement, panel spacing, heights, borders, and corner radii",
+			"Layout",
+			{ id: "layout" },
+		);
+		const layoutPlayerSub = addSubsection(layoutSec, "Player Bar", "Play/pause position, bar width, and height", {
+			id: "layoutPlayer",
+			defaultOpen: true,
+		});
 		addSegmented(
-			layoutSec,
-			"Player Controls",
+			layoutPlayerSub.body,
+			"Player Controls Position",
 			"Play/pause at left (Apple Music style) or centred (Spotify default).",
 			PLAYER_LAYOUTS,
 			playerLayout,
@@ -4309,8 +4755,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			},
 		);
 		addSegmented(
-			layoutSec,
-			"Player Width",
+			layoutPlayerSub.body,
+			"Player Bar Width",
 			"Floating capsule pill or full-width bar.",
 			PLAYER_WIDTHS,
 			playerWidth,
@@ -4320,7 +4766,21 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			},
 		);
 		addSlider(
-			layoutSec,
+			layoutPlayerSub.body,
+			"Player Pill Height",
+			"Height of the bottom floating player capsule.",
+			58, 96, 2,
+			() => eng().pillHeight,
+			(v) => setCustomEnginePref("pillHeight", v),
+			(v) => `${v}px`,
+			() => THEME_CUSTOM_DEFAULTS.pillHeight,
+		);
+		const layoutSpaceSub = addSubsection(layoutSec, "Window Spacing & Borders", "Gaps, top toolbar height, and glass edge thickness", {
+			id: "layoutSpace",
+			defaultOpen: false,
+		});
+		addSlider(
+			layoutSpaceSub.body,
 			"Panel Gap",
 			"Spacing between sidebar, main view, and window edges.",
 			0, 24, 1,
@@ -4330,47 +4790,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => THEME_CUSTOM_DEFAULTS.panelGap,
 		);
 		addSlider(
-			layoutSec,
-			"Panel Corner Radius",
-			"Roundness of the left library, center view, and right sidebar panels.",
-			0, 32, 1,
-			() => eng().panelRadius,
-			(v) => setCustomEnginePref("panelRadius", v),
-			(v) => `${v}px`,
-			() => THEME_CUSTOM_DEFAULTS.panelRadius,
-		);
-		addSlider(
-			layoutSec,
-			"Artwork Corner Radius",
-			"Roundness of album covers, playlist art, and thumbnails.",
-			0, 20, 1,
-			() => eng().artRadius,
-			(v) => setCustomEnginePref("artRadius", v),
-			(v) => `${v}px`,
-			() => THEME_CUSTOM_DEFAULTS.artRadius,
-		);
-		addSlider(
-			layoutSec,
-			"Menu Corner Radius",
-			"Roundness of context menus, popovers, and dropdowns.",
-			0, 24, 1,
-			() => eng().menuRadius,
-			(v) => setCustomEnginePref("menuRadius", v),
-			(v) => `${v}px`,
-			() => THEME_CUSTOM_DEFAULTS.menuRadius,
-		);
-		addSlider(
-			layoutSec,
-			"Player Pill Height",
-			"Height of the bottom floating player capsule.",
-			58, 96, 2,
-			() => eng().pillHeight,
-			(v) => setCustomEnginePref("pillHeight", v),
-			(v) => `${v}px`,
-			() => THEME_CUSTOM_DEFAULTS.pillHeight,
-		);
-		addSlider(
-			layoutSec,
+			layoutSpaceSub.body,
 			"Top Toolbar Height",
 			"Height of the top navigation bar.",
 			40, 68, 2,
@@ -4380,7 +4800,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => THEME_CUSTOM_DEFAULTS.toolbarHeight,
 		);
 		addSlider(
-			layoutSec,
+			layoutSpaceSub.body,
 			"Glass Edge Border Width",
 			"Hairline border thickness around glass panels and pills (0px = borderless).",
 			0, 2, 0.5,
@@ -4389,11 +4809,54 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			(v) => `${Number(v).toFixed(1)}px`,
 			() => THEME_CUSTOM_DEFAULTS.edgeWidth,
 		);
+		const layoutRadiiSub = addSubsection(layoutSec, "Corner Radii", "Roundness of panels, cover artwork, and context menus", {
+			id: "layoutRadii",
+			defaultOpen: false,
+		});
+		addSlider(
+			layoutRadiiSub.body,
+			"Panel Corner Radius",
+			"Roundness of the left library, center view, and right sidebar panels.",
+			0, 32, 1,
+			() => eng().panelRadius,
+			(v) => setCustomEnginePref("panelRadius", v),
+			(v) => `${v}px`,
+			() => THEME_CUSTOM_DEFAULTS.panelRadius,
+		);
+		addSlider(
+			layoutRadiiSub.body,
+			"Artwork Corner Radius",
+			"Roundness of album covers, playlist art, and thumbnails.",
+			0, 20, 1,
+			() => eng().artRadius,
+			(v) => setCustomEnginePref("artRadius", v),
+			(v) => `${v}px`,
+			() => THEME_CUSTOM_DEFAULTS.artRadius,
+		);
+		addSlider(
+			layoutRadiiSub.body,
+			"Menu Corner Radius",
+			"Roundness of context menus, popovers, and dropdowns.",
+			0, 24, 1,
+			() => eng().menuRadius,
+			(v) => setCustomEnginePref("menuRadius", v),
+			(v) => `${v}px`,
+			() => THEME_CUSTOM_DEFAULTS.menuRadius,
+		);
 
-		// Section 7: Typography, Shadows & Motion
-		const motionSec = addSection("Typography, Shadows & Motion", "Font stack, drop shadows, menu fade animations, and card hover motion", "Motion");
+		// Section 9: Typography, Shadows & Motion
+		const styleSec = addSection(
+			"Typography, Shadows & Motion",
+			"Typeface stack, elevation shadows, context menu fade, and card hover zoom",
+			"Style",
+			{ id: "style" },
+		);
+		const styleFontSub = addSubsection(styleSec, "Typography", "UI font stack across Spotify (web fonts load on demand)", {
+			id: "styleFont",
+			defaultOpen: true,
+		});
 		addSegmented(
-			motionSec,
+			styleFontSub.body,
 			"Font Family",
 			"UI typeface across Spotify (web fonts load on demand when picked).",
 			[
@@ -4407,29 +4870,101 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			() => eng().fontFamily,
 			(v) => setCustomEnginePref("fontFamily", v),
 		);
+		const styleMotionSub = addSubsection(styleSec, "Shadows & UI Animations", "Drop shadows, context menu fades, and hover zoom transitions", {
+			id: "styleMotion",
+			defaultOpen: false,
+		});
 		addToggle(
-			motionSec,
+			styleMotionSub.body,
 			"UI Drop Shadows",
 			"Glass capsule, menu, and album artwork elevation shadows (off = flat & lighter GPU).",
 			() => eng().uiShadows,
 			(v) => setCustomEnginePref("uiShadows", v),
 		);
 		addToggle(
-			motionSec,
+			styleMotionSub.body,
 			"Menu Fade-In Animation",
 			"Smooth fade transition when opening right-click context menus.",
 			() => eng().menuFadeAnim,
 			(v) => setCustomEnginePref("menuFadeAnim", v),
 		);
 		addToggle(
-			motionSec,
+			styleMotionSub.body,
 			"Card Artwork Hover Zoom",
 			"Subtle scale-up effect when hovering album and playlist cards.",
 			() => eng().cardHoverZoom,
 			(v) => setCustomEnginePref("cardHoverZoom", v),
 		);
 
-		page.append(header, scroll);
+		// Section 10: Focus, Sleep & Pause
+		const powerSec = addSection(
+			"Focus, Sleep & Pause",
+			"Control how GlassCanvas behaves when unfocused, minimized, or paused",
+			"Sleep",
+			{ id: "power" },
+		);
+		addSegmented(
+			powerSec.body,
+			"When Window Unfocused",
+			"Behavior while Spotify is behind another app.",
+			[["play", "Keep Playing"], ["pause", "Pause Motion"], ["unload", "Unload Video"]],
+			() => eng().unfocusedAction,
+			(v) => setCustomEnginePref("unfocusedAction", v),
+		);
+		addToggle(
+			powerSec.body,
+			"Deep Sleep When Minimized",
+			"Frees VP9 video decoders, MSE buffers, WebGL Kawarp, and audio analysis while minimized.",
+			() => eng().deepSleepMinimized,
+			(v) => setCustomEnginePref("deepSleepMinimized", v),
+		);
+		const delaySlider = addSlider(
+			powerSec.body,
+			"Minimize Release Delay",
+			"How long to wait after minimizing before releasing memory (0s = instant).",
+			0, 30, 1,
+			() => eng().hiddenReleaseSec,
+			(v) => setCustomEnginePref("hiddenReleaseSec", v),
+			(v) => (v === 0 ? "Instant (0s)" : `${v}s`),
+			() => PERF_ENGINE_DEFAULTS.custom.hiddenReleaseSec,
+		);
+		syncers.push(() => {
+			delaySlider.row.classList.toggle("is-disabled", !eng().deepSleepMinimized);
+			delaySlider.input.disabled = !eng().deepSleepMinimized;
+		});
+		addToggle(
+			powerSec.body,
+			"Pause Motion When Music Paused",
+			"Freezes Canvas video & Visualizer and slows Kawarp drift whenever playback is paused.",
+			() => eng().pauseOnTrackPause,
+			(v) => setCustomEnginePref("pauseOnTrackPause", v),
+		);
+
+		page.append(header, body);
+
+		function applySmartOpenState() {
+			const bg = currentBg();
+			const mat = panelsMode();
+			const activeBgSecId = bg === "classic"
+				? "classic"
+				: bg === "static" || bg === "animated"
+					? "kawarp"
+					: bg === "canvas"
+						? "canvas"
+						: bg === "visualizer"
+							? "visualizer"
+							: "";
+			for (const s of allSections) {
+				const shouldOpen = s.id === "backdrop" || s.id === "glass" || s.id === activeBgSecId;
+				s.setOpen(shouldOpen);
+				if (s.id === "glass") {
+					for (const sub of s.subsections) sub.setOpen(sub.id === `glass-${mat}`);
+				} else if (shouldOpen && s.subsections.length) {
+					s.subsections.forEach((sub, idx) => sub.setOpen(idx === 0));
+				}
+			}
+			syncExpandAllBtn();
+		}
 
 		function sync() {
 			const slotPrefs = eng();
@@ -4447,13 +4982,409 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			resetBtn.title = `Reset Custom (${slotLabel}) sliders and engine settings back to defaults.`;
 			presetLabel.textContent = `Load preset into Custom (${slotLabel}):`;
 			for (const fn of syncers) fn();
+			syncExpandAllBtn();
 		}
 
 		function resetSlotForOpen() {
 			editSlot = defaultCustomEditSlot();
+			applySmartOpenState();
 		}
 
-		return { node: page, sync, resetSlotForOpen };
+		return { node: page, previewSlot, sync, resetSlotForOpen };
+	}
+
+	function createSettingsPreview(el) {
+		const wrap = el("div", "lm-preview-wrap");
+		const preview = el("div", "lm-preview");
+		preview.setAttribute("aria-hidden", "true");
+
+		// Backdrop stack: blurred/warped artwork + live Canvas/Vivy mirror canvas + fallback SVG + dim + scrim
+		const backdropEl = el("div", "lm-preview-backdrop");
+		const art = el("div", "lm-preview-art");
+		const liveCanvas = el("canvas", "lm-preview-live");
+		liveCanvas.width = 360;
+		liveCanvas.height = 225;
+		liveCanvas.dataset.active = "0";
+		const liveCtx = liveCanvas.getContext("2d", { alpha: false });
+
+		const vizFallback = el("div", "lm-preview-viz-fallback");
+		vizFallback.innerHTML =
+			'<svg viewBox="0 0 360 225" preserveAspectRatio="none" aria-hidden="true">' +
+			'<g class="lm-preview-viz-ridge">' +
+			'<path class="lm-viz-wave lm-viz-w1" d="M0 156 C55 128 110 174 165 142 C220 112 285 162 360 132 L360 225 L0 225 Z"/>' +
+			'<path class="lm-viz-wave lm-viz-w2" d="M0 170 C65 144 125 186 190 152 C255 120 305 172 360 148 L360 225 L0 225 Z"/>' +
+			'<path class="lm-viz-stroke lm-viz-s1" d="M0 156 C55 128 110 174 165 142 C220 112 285 162 360 132"/>' +
+			'<path class="lm-viz-stroke lm-viz-s2" d="M0 170 C65 144 125 186 190 152 C255 120 305 172 360 148"/>' +
+			'<path class="lm-viz-stroke lm-viz-s3" d="M0 185 C70 166 135 198 205 168 C270 142 318 184 360 164"/>' +
+			"</g>" +
+			'<g class="lm-preview-viz-drift">' +
+			'<polygon class="lm-viz-plane lm-viz-p1" points="0,175 140,86 360,126 360,225 0,225"/>' +
+			'<polygon class="lm-viz-plane lm-viz-p2" points="0,192 175,114 360,148 360,225 0,225"/>' +
+			'<line class="lm-viz-edge" x1="0" y1="175" x2="360" y2="126"/>' +
+			'<line class="lm-viz-edge lm-viz-edge-2" x1="0" y1="192" x2="360" y2="148"/>' +
+			"</g>" +
+			"</svg>";
+
+		const dimEl = el("div", "lm-preview-dim");
+		const scrimEl = el("div", "lm-preview-scrim");
+		backdropEl.append(art, liveCanvas, vizFallback, dimEl, scrimEl);
+
+		// Top global toolbar
+		const topbar = el("div", "lm-preview-topbar");
+		const topLeft = el("div", "lm-preview-top-left");
+		const histPill = el("div", "lm-preview-pill lm-preview-hist");
+		histPill.append(el("span"), el("span"));
+		const appsPill = el("div", "lm-preview-pill lm-preview-apps");
+		appsPill.append(el("span"), el("span"), el("span"));
+		topLeft.append(histPill, appsPill);
+
+		const topCenter = el("div", "lm-preview-top-center");
+		const homePill = el("div", "lm-preview-pill lm-preview-home");
+		homePill.append(el("span"));
+		const searchPill = el("div", "lm-preview-pill lm-preview-search");
+		searchPill.append(el("i"), el("span"));
+		topCenter.append(homePill, searchPill);
+
+		const topRight = el("div", "lm-preview-top-right");
+		const avatarPill = el("div", "lm-preview-pill lm-preview-avatar");
+		avatarPill.append(el("span"));
+		topRight.append(avatarPill);
+		topbar.append(topLeft, topCenter, topRight);
+
+		// Workspace: Left Library Sidebar + Main Album/Playlist View
+		const workspace = el("div", "lm-preview-workspace");
+		const side = el("div", "lm-preview-panel lm-preview-side");
+		const sideHead = el("div", "lm-preview-side-head");
+		sideHead.append(el("span"), el("i"));
+		side.append(sideHead);
+
+		let activeSideThumb = null;
+		const swatchTones = ["a", "b", "c", "d", "e"];
+		for (let i = 0; i < 5; i++) {
+			const sRow = el("div", i === 0 ? "lm-preview-side-row is-active" : "lm-preview-side-row");
+			const thumb = el("span", `lm-preview-thumb lm-thumb-${swatchTones[i]}`);
+			if (i === 0) activeSideThumb = thumb;
+			const meta = el("div", "lm-preview-side-meta");
+			meta.append(el("span", "lm-preview-bar lm-bar-w1"), el("span", "lm-preview-bar lm-bar-w2"));
+			sRow.append(thumb, meta);
+			side.append(sRow);
+		}
+
+		const main = el("div", "lm-preview-panel lm-preview-main");
+		const hero = el("div", "lm-preview-hero");
+		const heroArt = el("div", "lm-preview-hero-art");
+		const heroMeta = el("div", "lm-preview-hero-meta");
+		const heroType = el("span", "lm-preview-hero-type", "ALBUM");
+		const heroTitle = el("div", "lm-preview-hero-title", "GlassCanvas");
+		const heroSub = el("div", "lm-preview-hero-sub", "Spotify Desktop");
+		heroMeta.append(heroType, heroTitle, heroSub);
+		hero.append(heroArt, heroMeta);
+
+		const actions = el("div", "lm-preview-actions");
+		const heroPlay = el("div", "lm-preview-playbtn");
+		heroPlay.innerHTML =
+			'<svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor" aria-hidden="true"><path d="M4.2 3.1v9.8l8-4.9-8-4.9Z"/></svg>';
+		actions.append(heroPlay, el("span", "lm-preview-act-heart"), el("span", "lm-preview-act-dot"), el("span", "lm-preview-act-dot"));
+
+		const tracks = el("div", "lm-preview-tracks");
+		let activeTrackName = null;
+		for (let i = 0; i < 4; i++) {
+			const isPlayingRow = i === 1;
+			const tr = el("div", isPlayingRow ? "lm-preview-track is-playing" : "lm-preview-track");
+			if (isPlayingRow) {
+				const eq = el("span", "lm-preview-eq");
+				eq.append(el("i"), el("i"), el("i"));
+				activeTrackName = el("span", "lm-preview-track-name", "GlassCanvas");
+				tr.append(eq, activeTrackName, el("span", "lm-preview-track-dur"));
+			} else {
+				const num = el("span", "lm-preview-track-num", String(i + 1));
+				const bars = el("div", "lm-preview-track-bars");
+				bars.append(el("span", i === 0 ? "lm-bar-t1" : i === 2 ? "lm-bar-t2" : "lm-bar-t3"), el("span", "lm-bar-sub"));
+				tr.append(num, bars, el("span", "lm-preview-track-dur"));
+			}
+			tracks.append(tr);
+		}
+		main.append(hero, actions, tracks);
+		workspace.append(side, main);
+
+		// Bottom floating/full-width Player Pill
+		const player = el("div", "lm-preview-player");
+		const controls = el("div", "lm-preview-controls");
+		const ctrlPrev = el("i");
+		const ctrlDisc = el("span", "lm-preview-play-disc");
+		ctrlDisc.innerHTML =
+			'<svg viewBox="0 0 16 16" width="8" height="8" fill="currentColor" aria-hidden="true"><path d="M5 3.5h2v9H5v-9Zm4 0h2v9H9v-9Z"/></svg>';
+		const ctrlNext = el("i");
+		controls.append(ctrlPrev, ctrlDisc, ctrlNext);
+
+		const lcd = el("div", "lm-preview-lcd");
+		const cover = el("div", "lm-preview-cover");
+		const lcdBody = el("div", "lm-preview-lcd-body");
+		const lcdTop = el("div", "lm-preview-lcd-text");
+		const title = el("div", "lm-preview-title", "GlassCanvas");
+		const artist = el("div", "lm-preview-artist", "Ready");
+		lcdTop.append(title, artist);
+		const progress = el("div", "lm-preview-progress");
+		progress.append(el("div", "lm-preview-progress-fill"));
+		lcdBody.append(lcdTop, progress);
+		lcd.append(cover, lcdBody);
+
+		const extra = el("div", "lm-preview-extra");
+		const vol = el("div", "lm-preview-vol");
+		vol.append(el("div", "lm-preview-vol-fill"));
+		extra.append(el("i"), el("i"), vol);
+		player.append(controls, lcd, extra);
+
+		preview.append(backdropEl, topbar, workspace, player);
+
+		// Live status caption bar directly below the preview window
+		const caption = el("div", "lm-preview-caption");
+		const captionLeft = el("div", "lm-preview-caption-left");
+		const liveDot = el("span", "lm-preview-live-dot");
+		const captionMain = el("span", "lm-preview-caption-main", "Dark · Frosted · Blur");
+		captionLeft.append(liveDot, captionMain);
+		const captionSub = el("span", "lm-preview-caption-sub", "Pill · Left");
+		caption.append(captionLeft, captionSub);
+
+		wrap.append(preview, caption);
+
+		let mirrorRaf = 0;
+		let mirrorTimer = 0;
+		let visBound = false;
+		let lastArtUrl = null;
+		let lastTrackText = "";
+		let lastArtistText = "";
+		let lastAlbumText = "";
+		let lastCapMain = "";
+		let lastCapSub = "";
+
+		const getLiveSource = () => {
+			const bg = backgroundMode();
+			if (bg === "canvas" && canvasState.active) {
+				if (canvasState.wrap?.classList.contains("lm-video-fps-capped") && canvasState.fpsCanvas?.width > 0) {
+					return { kind: "canvas", el: canvasState.fpsCanvas, w: canvasState.fpsCanvas.width, h: canvasState.fpsCanvas.height };
+				}
+				const video = canvasState.videos[canvasState.slot];
+				if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+					return { kind: "canvas", el: video, w: video.videoWidth, h: video.videoHeight };
+				}
+			}
+			if (bg === "visualizer" && vivyState.active && vivyState.host) {
+				const vc = vivyState.host.querySelector("canvas");
+				if (vc && vc.width > 0 && vc.height > 0) {
+					return { kind: "visualizer", el: vc, w: vc.width, h: vc.height };
+				}
+			}
+			return null;
+		};
+
+		const drawLiveFrame = (src) => {
+			if (!src || !liveCtx) return false;
+			const dw = liveCanvas.width;
+			const dh = liveCanvas.height;
+			const srcRatio = src.w / src.h;
+			const dstRatio = dw / dh;
+			let sx = 0;
+			let sy = 0;
+			let sw = src.w;
+			let sh = src.h;
+			if (srcRatio > dstRatio) {
+				sw = src.h * dstRatio;
+				sx = (src.w - sw) / 2;
+			} else if (srcRatio < dstRatio) {
+				sh = src.w / dstRatio;
+				sy = (src.h - sh) / 2;
+			}
+			try {
+				liveCtx.drawImage(src.el, sx, sy, sw, sh, 0, 0, dw, dh);
+				if (src.kind === "visualizer") {
+					const pic = readVivyPicture();
+					const nextBlend = pic.transparency > 0 ? "screen" : "";
+					if (liveCanvas.style.mixBlendMode !== nextBlend) liveCanvas.style.mixBlendMode = nextBlend;
+					const nextFilter = src.el.style.filter || "";
+					if (liveCanvas.style.filter !== nextFilter) liveCanvas.style.filter = nextFilter;
+				} else {
+					if (liveCanvas.style.mixBlendMode) liveCanvas.style.mixBlendMode = "";
+					if (liveCanvas.style.filter) liveCanvas.style.filter = "";
+				}
+				return true;
+			} catch {
+				return false;
+			}
+		};
+
+		const canMirrorNow = () => wrap.isConnected && !wrap.hidden && document.visibilityState === "visible" && root.dataset.lmPeeking !== "1";
+
+		const stopMirror = (unbindVis = false) => {
+			if (mirrorRaf) {
+				cancelAnimationFrame(mirrorRaf);
+				mirrorRaf = 0;
+			}
+			if (mirrorTimer) {
+				clearTimeout(mirrorTimer);
+				mirrorTimer = 0;
+			}
+			if (unbindVis && visBound) {
+				visBound = false;
+				document.removeEventListener("visibilitychange", onMirrorVisibility);
+			}
+			if (liveCanvas.dataset.active !== "0") liveCanvas.dataset.active = "0";
+		};
+
+		const scheduleNextMirror = () => {
+			if (mirrorTimer || mirrorRaf || !canMirrorNow()) return;
+			mirrorTimer = setTimeout(() => {
+				mirrorTimer = 0;
+				if (!canMirrorNow()) {
+					stopMirror(!wrap.isConnected);
+					return;
+				}
+				mirrorRaf = requestAnimationFrame(mirrorStep);
+			}, 80);
+		};
+
+		const onMirrorVisibility = () => {
+			if (!wrap.isConnected) {
+				stopMirror(true);
+				return;
+			}
+			if (canMirrorNow()) syncMirrorLoop();
+			else stopMirror(false);
+		};
+
+		const mirrorStep = () => {
+			mirrorRaf = 0;
+			if (!canMirrorNow()) {
+				stopMirror(!wrap.isConnected);
+				return;
+			}
+			const src = getLiveSource();
+			if (!src) {
+				stopMirror(false);
+				return;
+			}
+			const ok = drawLiveFrame(src);
+			const nextActive = ok ? "1" : "0";
+			if (liveCanvas.dataset.active !== nextActive) liveCanvas.dataset.active = nextActive;
+			scheduleNextMirror();
+		};
+
+		const syncMirrorLoop = () => {
+			if (!canMirrorNow()) {
+				stopMirror(!wrap.isConnected);
+				return;
+			}
+			const src = getLiveSource();
+			if (!src) {
+				stopMirror(false);
+				return;
+			}
+			if (!visBound) {
+				visBound = true;
+				document.addEventListener("visibilitychange", onMirrorVisibility);
+			}
+			const ok = drawLiveFrame(src);
+			const nextActive = ok ? "1" : "0";
+			if (liveCanvas.dataset.active !== nextActive) liveCanvas.dataset.active = nextActive;
+			scheduleNextMirror();
+		};
+
+		const sync = () => {
+			const theme = root.dataset.lmTheme || "dark";
+			const perf = perfProfile();
+			const glass = panelsMode();
+			const bg = backgroundMode();
+			const ctrl = playerLayout();
+			const pl = playerWidth();
+			const preset = vivyPreset();
+			const pic = readVivyPicture();
+			const cfg = activeEngineConfig();
+			const motionPaused = (!Spicetify.Player.isPlaying?.() && cfg.pauseOnTrackPause) || mqMotion.matches;
+
+			const nextData = {
+				theme,
+				perf,
+				glass,
+				background: bg,
+				controls: ctrl,
+				player: pl,
+				vizPreset: preset,
+				vizTransparent: pic.transparency > 0 ? "1" : "0",
+				motionPaused: motionPaused ? "1" : "0",
+			};
+			for (const k in nextData) {
+				if (preview.dataset[k] !== nextData[k]) preview.dataset[k] = nextData[k];
+			}
+
+			const url = state.backdropUrl || "";
+			if (url !== lastArtUrl) {
+				lastArtUrl = url;
+				const bgImg = url ? `url("${url}")` : "none";
+				art.style.backgroundImage = bgImg;
+				cover.style.backgroundImage = bgImg;
+				heroArt.style.backgroundImage = bgImg;
+				if (activeSideThumb) activeSideThumb.style.backgroundImage = bgImg;
+			}
+
+			const item = Spicetify.Player.data?.item;
+			const trackName = item?.name || "GlassCanvas";
+			const artistNames = Array.isArray(item?.artists)
+				? item.artists.map((a) => a?.name).filter(Boolean).join(", ")
+				: "";
+			const artistText = artistNames || item?.metadata?.artist_name || "Spotify Desktop";
+			const albumName = item?.album?.name || item?.metadata?.album_title || trackName;
+
+			if (trackName !== lastTrackText) {
+				lastTrackText = trackName;
+				title.textContent = trackName;
+				if (activeTrackName) activeTrackName.textContent = trackName;
+			}
+			if (artistText !== lastArtistText) {
+				lastArtistText = artistText;
+				artist.textContent = artistText;
+				heroSub.textContent = artistText;
+			}
+			if (albumName !== lastAlbumText) {
+				lastAlbumText = albumName;
+				heroTitle.textContent = albumName;
+			}
+
+			const themeLabel = theme === "light" ? "Light" : "Dark";
+			const glassLabel = PANEL_MODES.find(([m]) => m === glass)?.[1] || "Frosted";
+			const bgEntry = BG_MODES.find(([m]) => m === bg);
+			let bgText = bgEntry ? bgEntry[1] : "Blur";
+			let isLiveStream = false;
+			if (bg === "canvas" && canvasState.active) {
+				const v = canvasState.videos[canvasState.slot];
+				if (canvasState.source === "motion") {
+					bgText = "Motion Art";
+					isLiveStream = true;
+				} else if (v?.videoWidth && v?.videoHeight) {
+					bgText = `Canvas (${v.videoWidth}×${v.videoHeight})`;
+					isLiveStream = true;
+				}
+			} else if (bg === "visualizer") {
+				const presetName = VIVY_PRESETS.find(([p]) => p === preset)?.[1] || "Ridgeline";
+				bgText = `Visualizer (${presetName})`;
+				isLiveStream = !!vivyState.active;
+			}
+			const nextCapMain = `${themeLabel} · ${glassLabel} · ${bgText}`;
+			const nextCapSub = `${pl === "full" ? "Full" : "Pill"} · ${ctrl === "controls-centre" ? "Centre" : "Left"}`;
+			if (nextCapMain !== lastCapMain) {
+				lastCapMain = nextCapMain;
+				captionMain.textContent = nextCapMain;
+			}
+			if (nextCapSub !== lastCapSub) {
+				lastCapSub = nextCapSub;
+				captionSub.textContent = nextCapSub;
+			}
+		const nextLive = isLiveStream ? "1" : "0";
+		if (liveDot.dataset.live !== nextLive) liveDot.dataset.live = nextLive;
+
+		syncMirrorLoop();
+		};
+
+		return { node: wrap, sync, stop: () => stopMirror(true) };
 	}
 
 	function settingsContent() {
@@ -4465,24 +5396,12 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		};
 		const shell = el("div", "lm-settings-shell");
 		const box = el("div", "lm-settings");
-		const preview = el("div", "lm-preview");
-		preview.setAttribute("aria-hidden", "true");
-		const art = el("div", "lm-preview-art");
-		const side = el("div", "lm-preview-panel lm-preview-side");
-		const main = el("div", "lm-preview-panel lm-preview-main");
-		for (let i = 0; i < 3; i++) side.append(el("i"));
-		for (let i = 0; i < 4; i++) main.append(el("i"));
-		const player = el("div", "lm-preview-player");
-		const controls = el("div", "lm-preview-controls");
-		for (let i = 0; i < 3; i++) controls.append(el("i"));
-		const lcd = el("div", "lm-preview-lcd");
-		const cover = el("div", "lm-preview-cover");
-		const title = el("div", "lm-preview-title", Spicetify.Player.data?.item?.name || "GlassCanvas");
-		lcd.append(cover, title);
-		player.append(controls, lcd, el("div", "lm-preview-extra"));
-		preview.append(art, side, main, player);
+		const previewCtrl = createSettingsPreview(el);
+		const mainPreviewCol = el("div", "lm-settings-preview-col");
+		mainPreviewCol.append(previewCtrl.node);
 
 		const choices = el("div", "lm-settings-choices");
+		const rowsByLabel = new Map();
 		let perfRowNode = null;
 		let refreshPerfBar = () => {};
 		let refreshGlassControls = () => {};
@@ -4490,24 +5409,43 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		let refreshVisualizerControls = () => {};
 		let refreshBgAlert = () => {};
 
+		let customPage = null;
+		let wasConnected = false;
+		let updating = false;
+		let updateRaf = 0;
+
+		const ensureCustomPage = () => {
+			if (!customPage) {
+				customPage = createCustomSettingsPage(el, showMainPage, () => scheduleUpdate(true), () => shell);
+				shell.append(customPage.node);
+			}
+			return customPage;
+		};
 		const showCustomPage = () => {
-			customPage.resetSlotForOpen();
+			const cp = ensureCustomPage();
+			cp.resetSlotForOpen();
 			box.hidden = true;
-			customPage.node.hidden = false;
-			update();
+			cp.node.hidden = false;
+			if (previewCtrl.node.parentElement !== cp.previewSlot) cp.previewSlot.append(previewCtrl.node);
+			update(true);
 		};
 		const showMainPage = () => {
-			customPage.node.hidden = true;
+			if (customPage) customPage.node.hidden = true;
 			box.hidden = false;
-			update();
-			requestAnimationFrame(() => update());
+			if (previewCtrl.node.parentElement !== mainPreviewCol) mainPreviewCol.append(previewCtrl.node);
+			requestAnimationFrame(() => shell.isConnected && update(false));
 		};
 
 		const rows = SETTINGS.map(([label, modes, current, apply]) => {
 			const isPerf = label === "Performance";
 			const row = el("div", isPerf ? "lm-settings-row lm-perf-row" : "lm-settings-row");
 			const name = el("span", "lm-settings-label", label);
-			const group = el("div", isPerf ? "lm-segmented lm-perf-segmented" : "lm-segmented");
+			const groupClass = isPerf
+				? "lm-segmented lm-perf-segmented lm-segmented-auto"
+				: modes.length >= 5
+					? "lm-segmented lm-segmented-auto"
+					: "lm-segmented";
+			const group = el("div", groupClass);
 			group.setAttribute("role", "radiogroup");
 			group.setAttribute("aria-label", label);
 			const buttons = modes.map(([id, text]) => {
@@ -4517,17 +5455,16 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				button.addEventListener("click", () => {
 					safe(() => apply(id));
 					if (isPerf && id === "custom") showCustomPage();
-					else update();
+					else update(false);
 				});
 				group.append(button);
 				return [id, button];
 			});
-			row.append(name, group);
 			if (isPerf) {
-				const perfBar = el("div", "lm-perf-bar");
+				const perfHead = el("div", "lm-perf-head");
 				const perfDesc = el("span", "lm-perf-desc");
 				const perfActions = el("div", "lm-perf-actions");
-				const defaultsPanel = createPowerDefaultsPanel(el, () => update(), false);
+				const defaultsPanel = createPowerDefaultsPanel(el, () => update(false), false);
 				defaultsPanel.node.hidden = true;
 				let defaultsOpen = false;
 				const defaultsBtn = el("button", "lm-glass-reset-btn lm-defaults-btn");
@@ -4577,11 +5514,11 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				perfReset.type = "button";
 				perfReset.addEventListener("click", () => {
 					safe(resetActivePerfProfile);
-					update();
+					update(false);
 				});
 				perfActions.append(defaultsBtn, metricsBtn, peekBtn, editCustomBtn, perfReset);
-				perfBar.append(perfDesc, perfActions);
-				row.append(perfBar, defaultsPanel.node, mainImpactHud.node);
+				perfHead.append(name, perfActions);
+				row.append(perfHead, group, perfDesc, defaultsPanel.node, mainImpactHud.node);
 				refreshPerfBar = () => {
 					const id = perfProfile();
 					const entry = PERF_MODES.find(([m]) => m === id);
@@ -4593,73 +5530,221 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 					syncMetricsDrawer();
 				};
 				perfRowNode = row;
+			} else {
+				row.append(name, group);
 			}
 			if (label === "Glass") {
-				const glassControls = createGlassSettingsControls(el, () => update());
+				const glassControls = createGlassSettingsControls(el, () => update(true));
 				row.append(glassControls.node);
 				refreshGlassControls = glassControls.sync;
 			}
 			if (label === "Background") {
-				const bgAlert = createStatusAlert(el, backgroundMode, (m) => setBackgroundMode(m), () => update());
+				const bgAlert = createStatusAlert(el, backgroundMode, (m) => setBackgroundMode(m), () => update(false));
 				row.append(bgAlert.node);
 				refreshBgAlert = bgAlert.sync;
-				const controls = createCanvasSettingsControls(el, () => update());
+				const controls = createCanvasSettingsControls(el, () => update(true));
 				row.append(controls.node);
 				refreshCanvasControls = controls.sync;
-				const vizControls = createVisualizerSettingsControls(el, () => update());
+				const vizControls = createVisualizerSettingsControls(el, () => update(true));
 				row.append(vizControls.node);
 				refreshVisualizerControls = vizControls.sync;
 			}
-			if (!isPerf) choices.append(row);
+			if (!isPerf) rowsByLabel.set(label, row);
 			const lens = segmentedLens(group, buttons.map(([, button]) => button), (index) => {
 				const chosen = modes[index][0];
 				safe(() => apply(chosen));
 				if (isPerf && chosen === "custom") showCustomPage();
-				else update();
+				else update(false);
 			});
-			return () => {
+			return (skipLens = false) => {
 				buttons.forEach(([id, button]) => button.setAttribute("aria-checked", String(id === current())));
-				lens.sync();
+				if (!skipLens) lens.sync();
 			};
 		});
-		const reset = el("button", "lm-settings-reset", "Reset");
+
+		const addCard = (cardTitle) => {
+			const card = el("div", "lm-settings-card");
+			if (cardTitle) card.append(el("div", "lm-settings-card-title", cardTitle));
+			return card;
+		};
+		const appearanceCard = addCard("Appearance & Glass");
+		if (rowsByLabel.has("Mode")) appearanceCard.append(rowsByLabel.get("Mode"));
+		if (rowsByLabel.has("Glass")) appearanceCard.append(rowsByLabel.get("Glass"));
+
+		const ambientControls = el("div", "lm-canvas-controls lm-ambient-controls");
+		const ambientRow = el("div", "lm-canvas-slider");
+		const ambientHead = el("span", "lm-canvas-slider-head");
+		const ambientTitle = el("span", "lm-canvas-slider-name lm-vivy-resettable", "Playbar Ambient Glow");
+		const ambientReadout = el("span", "lm-canvas-slider-value");
+		ambientHead.append(ambientTitle, ambientReadout);
+		const ambientInput = el("input", "lm-canvas-range");
+		ambientInput.type = "range";
+		ambientInput.min = "0";
+		ambientInput.max = "100";
+		ambientInput.step = "5";
+		ambientInput.setAttribute("aria-label", "Playbar Ambient Glow");
+		ambientTitle.addEventListener("dblclick", () => {
+			safe(() => setLcdGlowStrength(profileDefault("lcdGlowStrength")));
+			update(true);
+		});
+		let ambientRaf = 0;
+		let pendingAmbient = null;
+		ambientInput.addEventListener("input", () => {
+			const val = Number(ambientInput.value);
+			ambientReadout.textContent = `${val}%`;
+			pendingAmbient = val;
+			if (!ambientRaf) {
+				ambientRaf = requestAnimationFrame(() => {
+					ambientRaf = 0;
+					if (pendingAmbient === null) return;
+					const v = pendingAmbient;
+					pendingAmbient = null;
+					safe(() => setLcdGlowStrength(v));
+					update(true);
+				});
+			}
+		});
+		ambientRow.append(ambientHead, ambientInput);
+		ambientControls.append(ambientRow);
+		appearanceCard.append(ambientControls);
+		const refreshAmbientControls = () => {
+			const v = lcdGlowStrength();
+			const vStr = String(v);
+			if (ambientInput.value !== vStr) ambientInput.value = vStr;
+			const text = `${v}%`;
+			if (ambientReadout.textContent !== text) ambientReadout.textContent = text;
+			const nextTitle = `Intensity of the artwork colour wash behind the track title inside the playbar. Double-click to reset to ${profileDefault("lcdGlowStrength")}%.`;
+			if (ambientTitle.title !== nextTitle) ambientTitle.title = nextTitle;
+		};
+
+		const bgCard = addCard("Backdrop Engine");
+		if (rowsByLabel.has("Background")) bgCard.append(rowsByLabel.get("Background"));
+
+		const playerCard = addCard("Player Bar");
+		const playerPair = el("div", "lm-settings-pair");
+		if (rowsByLabel.has("Controls")) playerPair.append(rowsByLabel.get("Controls"));
+		if (rowsByLabel.has("Player")) playerPair.append(rowsByLabel.get("Player"));
+		playerCard.append(playerPair);
+
+		const footer = el("div", "lm-settings-footer");
+		footer.append(el("span", "lm-settings-hint", "Tip: Double-click any slider label to reset"));
+		const reset = el("button", "lm-settings-reset", "Reset All");
 		reset.type = "button";
 		reset.addEventListener("click", () => {
 			safe(resetSettings);
-			update();
+			update(false);
 		});
-		choices.append(reset);
+		footer.append(reset);
+		choices.append(appearanceCard, bgCard, playerCard, footer);
+
+		const mainBody = el("div", "lm-settings-body");
+		mainBody.append(mainPreviewCol, choices);
 		if (perfRowNode) box.append(perfRowNode);
-		box.append(preview, choices);
+		box.append(mainBody);
 
-		const customPage = createCustomSettingsPage(el, showMainPage, () => update(), () => shell);
-		shell.append(box, customPage.node);
+		shell.append(box);
 
-		function update() {
-			if (!box.hidden) {
-				rows.forEach((refresh) => refresh());
-				refreshPerfBar();
-				refreshGlassControls();
-				refreshBgAlert();
-				refreshCanvasControls();
-				refreshVisualizerControls();
-				Object.assign(preview.dataset, {
-					theme: root.dataset.lmTheme || "dark",
-					perf: perfProfile(),
-					glass: panelsMode(),
-					background: backgroundMode(),
-					controls: playerLayout(),
-					player: playerWidth(),
-				});
-				const url = state.backdropUrl;
-				art.style.backgroundImage = cover.style.backgroundImage = url ? `url("${url}")` : "none";
+		let lastObservedWidth = 0;
+		const resizeObs = typeof ResizeObserver === "function"
+			? new ResizeObserver((entries) => {
+				if (!shell.isConnected) {
+					resizeObs.disconnect();
+					return;
+				}
+				const w = entries[0]?.contentRect?.width || 0;
+				if (!w || Math.abs(w - lastObservedWidth) < 2) return;
+				lastObservedWidth = w;
+				if (!box.hidden) scheduleUpdate(false);
+			})
+			: null;
+		resizeObs?.observe(shell);
+
+		const cleanup = () => {
+			if (updateRaf) {
+				cancelAnimationFrame(updateRaf);
+				updateRaf = 0;
 			}
-			if (!customPage.node.hidden) {
-				customPage.sync();
+			previewCtrl.stop();
+			resizeObs?.disconnect();
+		};
+
+		function update(skipLens = false) {
+			if (shell.isConnected) wasConnected = true;
+			else if (wasConnected) {
+				cleanup();
+				return;
+			}
+			if (updateRaf) {
+				cancelAnimationFrame(updateRaf);
+				updateRaf = 0;
+			}
+			if (updating) return;
+			updating = true;
+			try {
+				if (!box.hidden) {
+					rows.forEach((refresh) => refresh(skipLens));
+					refreshPerfBar();
+					refreshGlassControls();
+					refreshAmbientControls();
+					refreshBgAlert();
+					refreshCanvasControls();
+					refreshVisualizerControls();
+				}
+				if (customPage && !customPage.node.hidden) {
+					customPage.sync();
+				}
+				previewCtrl.sync();
+			} finally {
+				updating = false;
 			}
 		}
-		update();
-		return { box: shell, update };
+		function scheduleUpdate(skipLens = false) {
+			if (wasConnected && !shell.isConnected) return;
+			if (updateRaf) return;
+			updateRaf = requestAnimationFrame(() => {
+				updateRaf = 0;
+				update(skipLens);
+			});
+		}
+		update(true);
+		return {
+			box: shell,
+			update,
+			scheduleUpdate,
+			cleanup,
+			flushMount: () => requestAnimationFrame(() => shell.isConnected && update(false)),
+		};
+	}
+
+	function tagSettingsModal(box, onClose) {
+		if (!box) return;
+		const overlay = box.closest?.(".GenericModal__overlay");
+		if (overlay && overlay.dataset.lmSettingsOverlay !== "1") {
+			overlay.dataset.lmSettingsOverlay = "1";
+			if (onClose) {
+				overlay.addEventListener("click", (e) => {
+					const dialog = overlay.querySelector(".GenericModal, [role='dialog']");
+					if (dialog && !dialog.contains(e.target)) onClose();
+				});
+			}
+		}
+		const dialog = box.closest?.(".GenericModal, [role='dialog']");
+		if (dialog && dialog.dataset.lmSettingsDialog !== "1") dialog.dataset.lmSettingsDialog = "1";
+		const container = box.closest?.(".spicetify-popup-container, .main-embedWidgetGenerator-container, .main-trackCreditsModal-container") || dialog;
+		if (container) {
+			if (container.dataset.lmSettingsModal !== "1") container.dataset.lmSettingsModal = "1";
+			const header = container.querySelector(".spicetify-popup-header, .main-trackCreditsModal-header");
+			if (header && header.dataset.lmSettingsHeader !== "1") header.dataset.lmSettingsHeader = "1";
+			const closeBtn = header?.querySelector("button");
+			if (closeBtn && onClose && closeBtn.dataset.lmCloseHook !== "1") {
+				closeBtn.dataset.lmCloseHook = "1";
+				closeBtn.addEventListener("click", onClose, { once: true });
+			}
+			const content = container.querySelector(".spicetify-popup-content, .main-trackCreditsModal-mainSection");
+			if (content && content.dataset.lmSettingsContent !== "1") content.dataset.lmSettingsContent = "1";
+			const mainSlot = container.querySelector("main.main-trackCreditsModal-originalCredits");
+			if (mainSlot && mainSlot.dataset.lmSettingsMain !== "1") mainSlot.dataset.lmSettingsMain = "1";
+		}
 	}
 
 	function openSettings() {
@@ -4667,34 +5752,61 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			notifyUser("modal-missing", "Settings window is unavailable on this Spicetify version.", true, 6000, true);
 			return;
 		}
-		const { box, update } = settingsContent();
-		refreshSettingsMenu = update;
+		const { box, scheduleUpdate, cleanup, flushMount } = settingsContent();
+		const teardown = () => {
+			cleanup();
+			refreshSettingsMenu = () => {};
+		};
+		refreshSettingsMenu = () => {
+			if (!box.isConnected) {
+				teardown();
+				return;
+			}
+			scheduleUpdate(false);
+		};
 		Spicetify.PopupModal.display({ title: "GlassCanvas", content: box, isLarge: true });
+		tagSettingsModal(box, teardown);
+		requestAnimationFrame(() => box.isConnected && tagSettingsModal(box, teardown));
+		flushMount();
 	}
 
 	// The settings button joins the custom apps' links (ivLyrics, Marketplace…) at the end of their capsule. Spicetify
 	// puts it beside back and forward, where it stays when there are no custom apps. Their row is React's and can be
 	// rebuilt, so the button goes back whenever it is left out
 	function keepWithCustomApps(element) {
-		const nav = document.querySelector("#global-nav-bar") || document.body;
+		let nav = document.querySelector("#global-nav-bar");
 		let queued = false;
-		const place = () => {
-			queued = false;
-			const row = document.querySelector(".custom-navlinks-scrollable_container .spicetify-sc-scroller > div");
-			if (row && element.parentElement !== row) row.append(element);
-			// Same size and glass as the links beside it there; Spicetify's own compact look elsewhere
-			const button = element.querySelector("button");
-			const inRow = element.parentElement === row;
-			if (!button) return;
-			for (const name of ["main-globalNav-navLink", "main-globalNav-link-icon", "custom-navlink", "link-subtle"]) button.classList.toggle(name, inRow);
-			if (inRow) for (const name of [...button.classList]) if (name.endsWith("button-tertiary--condensed")) button.classList.remove(name);
-		};
-		new MutationObserver(() => {
+		let lastInRow = null;
+		let observingNav = !!nav;
+		const obs = new MutationObserver(() => {
+			if (!observingNav) {
+				const found = document.querySelector("#global-nav-bar");
+				if (found) {
+					nav = found;
+					observingNav = true;
+					obs.disconnect();
+					obs.observe(nav, { childList: true, subtree: true });
+				}
+			}
 			if (!queued) {
 				queued = true;
 				requestAnimationFrame(place);
 			}
-		}).observe(nav, { childList: true, subtree: true });
+		});
+		const place = () => {
+			queued = false;
+			const row = document.querySelector(".custom-navlinks-scrollable_container .spicetify-sc-scroller > div");
+			if (row && element.parentElement !== row) row.append(element);
+			const inRow = element.parentElement === row;
+			if (inRow === lastInRow) return;
+			lastInRow = inRow;
+			// Same size and glass as the links beside it there; Spicetify's own compact look elsewhere
+			const button = element.querySelector("button");
+			if (!button) return;
+			for (const name of ["main-globalNav-navLink", "main-globalNav-link-icon", "custom-navlink", "link-subtle"]) button.classList.toggle(name, inRow);
+			if (inRow) for (const name of [...button.classList]) if (name.endsWith("button-tertiary--condensed")) button.classList.remove(name);
+		};
+		obs.observe(nav || document.body, { childList: true, subtree: true });
 		place();
 	}
 
@@ -4856,8 +5968,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const cssString = (text) => `"${String(text).replace(/[\\"]/g, "\\$&").replace(/\s+/g, " ")}"`;
 		const artists = item?.artists?.map((artist) => artist.name).join(", ") || item?.metadata?.artist_name || "";
 		for (const [name, text] of [["--lm-track-name", item?.name], ["--lm-track-artists", artists]]) {
-			if (text) root.style.setProperty(name, cssString(text));
-			else root.style.removeProperty(name);
+			if (text) setRootPropIfChanged(name, cssString(text));
+			else removeRootPropIfPresent(name);
 		}
 	}
 
@@ -4937,14 +6049,26 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	const SWELL_SURFACES = `${GLASS_SURFACES}, ${PLAYER_BUTTONS}`;
 	function startGlassSwell() {
 		const states = new Map();
-		const motion = matchMedia(MOTION_QUERY);
-		const solid = matchMedia(SOLID_SURFACES_QUERY);
-		const enabled = () => root.dataset.lmPanels === "liquid" && glassPrefs().liquidSwell > 0 && !motion.matches && !solid.matches;
+		const enabled = () => root.dataset.lmPanels === "liquid" && glassPrefs().liquidSwell > 0 && !mqMotion.matches && !mqSolid.matches;
 		let frame = 0;
 		let last = 0;
+		let navEl = null;
+		let playEl = null;
 		const state = (el) => {
-			if (!states.has(el)) states.set(el, { x: { x: 0, v: 0 }, y: { x: 0, v: 0 }, press: { x: 0, v: 0 }, hovered: false, pressed: false });
-			return states.get(el);
+			let entry = states.get(el);
+			if (!entry) {
+				entry = {
+					x: { x: 0, v: 0 },
+					y: { x: 0, v: 0 },
+					press: { x: 0, v: 0 },
+					hovered: false,
+					pressed: false,
+					w: Math.max(el.offsetWidth, 1),
+					h: Math.max(el.offsetHeight, 1),
+				};
+				states.set(el, entry);
+			}
+			return entry;
 		};
 		function tick(now) {
 			frame = 0;
@@ -4953,9 +6077,9 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const on = enabled();
 			const mul = glassPrefs().liquidSwell / 100;
 			let moving = false;
-			for (const [el, st] of states) {
-				const w = Math.max(el.offsetWidth, 1);
-				const h = Math.max(el.offsetHeight, 1);
+			for (const [el, st] of [...states.entries()]) {
+				const w = st.w;
+				const h = st.h;
 				const hover = on && st.hovered && el.isConnected ? 1 : 0;
 				const pressable = w <= 80 && h <= 80;
 				const a = stepSpring(st.x, hover, SWELL_SPRINGS.hoverX, dt);
@@ -4979,26 +6103,32 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			if (!frame) frame = requestAnimationFrame(tick);
 		};
 		const surface = (target) => {
-			const el = enabled() ? target.closest?.(SWELL_SURFACES) : null;
+			if (!enabled()) return null;
+			if (!navEl || !navEl.isConnected) navEl = document.getElementById("global-nav-bar");
+			if (!playEl || !playEl.isConnected) playEl = document.querySelector(".Root__now-playing-bar");
+			if (!(navEl?.contains(target) || playEl?.contains(target))) return null;
+			const el = target.closest?.(SWELL_SURFACES);
 			return el && !el.matches(SWELL_SKIP) ? el : null;
 		};
 		document.addEventListener("pointerover", (event) => {
+			if (root.dataset.lmPanels !== "liquid" && !states.size) return;
 			if (!enabled() && !states.size) return;
 			const el = surface(event.target);
 			for (const [other, st] of states) if (other !== el) st.hovered = false;
 			if (el) state(el).hovered = true;
-			kick();
+			if (el || states.size) kick();
 		}, true);
 		document.addEventListener("pointerout", (event) => {
-			if (event.relatedTarget || (!enabled() && !states.size)) return;
+			if (event.relatedTarget || !states.size) return;
 			for (const st of states.values()) st.hovered = st.pressed = false;
 			kick();
 		}, true);
 		document.addEventListener("pointerdown", (event) => {
+			if (root.dataset.lmPanels !== "liquid" && !states.size) return;
 			if (!enabled() && !states.size) return;
 			const el = surface(event.target);
 			if (el) state(el).pressed = true;
-			kick();
+			if (el || states.size) kick();
 		}, true);
 		const release = () => {
 			if (!states.size) return;
@@ -5106,6 +6236,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const defs = document.createElementNS(ns, "defs");
 		svg.append(defs);
 		const entries = new Map();
+		const mapCache = new Map();
+		let sharedCanvas = null;
 		const solid = matchMedia(SOLID_SURFACES_QUERY);
 		let serial = 0;
 		let frame = 0;
@@ -5115,40 +6247,31 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
 			return node;
 		};
-		function update(el, entry) {
-			const { width, height } = el.getBoundingClientRect();
-			if (width < 1 || height < 1) return;
-			const radius = Math.min(parseFloat(getComputedStyle(el).borderTopLeftRadius) || height / 2, width / 2, height / 2);
-			const prefs = glassPrefs();
-			const refract = prefs.liquidRefract;
-			const frost = prefs.liquidFrost;
-			entry.softBlur.setAttribute("stdDeviation", String(frost));
-			const mapKey = `${Math.round(width)}:${Math.round(height)}:${radius}:${refract}`;
-			const margin = Math.ceil(Math.max(frost * 3, (Math.min(width, height) / 2) * (refract / 100) + 2));
-			entry.filter.setAttribute("x", -margin);
-			entry.filter.setAttribute("y", -margin);
-			entry.filter.setAttribute("width", width + margin * 2);
-			entry.filter.setAttribute("height", height + margin * 2);
-			if (entry.key === mapKey) return;
-			entry.key = mapKey;
-			const canvas = document.createElement("canvas");
+		function getOrBuildOpticsMap(width, height, radius, refract, mapKey) {
+			const cached = mapCache.get(mapKey);
+			if (cached) {
+				mapCache.delete(mapKey);
+				mapCache.set(mapKey, cached);
+				return cached;
+			}
+			sharedCanvas ??= document.createElement("canvas");
 			const ratio = Math.min(1, 768 / width, 256 / height);
-			canvas.width = Math.max(1, Math.round(width * ratio));
-			canvas.height = Math.max(1, Math.round(height * ratio));
-			const ctx = canvas.getContext("2d");
-			if (!ctx) return;
-			const map = ctx.createImageData(canvas.width, canvas.height);
+			sharedCanvas.width = Math.max(1, Math.round(width * ratio));
+			sharedCanvas.height = Math.max(1, Math.round(height * ratio));
+			const ctx = sharedCanvas.getContext("2d");
+			if (!ctx) return null;
+			const map = ctx.createImageData(sharedCanvas.width, sharedCanvas.height);
 			// Pull up to liquidRefract% of the shape's half-height at the rim (default 40%)
 			const strength = (Math.min(width, height) / 2) * (refract / 100);
-			const count = canvas.width * canvas.height;
+			const count = sharedCanvas.width * sharedCanvas.height;
 			const offsets = new Float32Array(count * 2);
 			const masks = new Float32Array(count);
 			let max = 0;
 			if (refract > 0) {
-				for (let y = 0; y < canvas.height; y++) {
-					for (let x = 0; x < canvas.width; x++) {
-						const n = y * canvas.width + x;
-						const lens = liquidLensOffset((x + 0.5) * width / canvas.width, (y + 0.5) * height / canvas.height, width, height, radius, strength);
+				for (let y = 0; y < sharedCanvas.height; y++) {
+					for (let x = 0; x < sharedCanvas.width; x++) {
+						const n = y * sharedCanvas.width + x;
+						const lens = liquidLensOffset((x + 0.5) * width / sharedCanvas.width, (y + 0.5) * height / sharedCanvas.height, width, height, radius, strength);
 						offsets[n * 2] = lens.x;
 						offsets[n * 2 + 1] = lens.y;
 						masks[n] = Math.sqrt(lens.weight);
@@ -5166,27 +6289,112 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				map.data[n * 4 + 3] = 255;
 			}
 			ctx.putImageData(map, 0, 0);
-			entry.displacement.setAttribute("scale", scale);
+			const result = { href: sharedCanvas.toDataURL(), scale };
+			mapCache.set(mapKey, result);
+			while (mapCache.size > 32) {
+				mapCache.delete(mapCache.keys().next().value);
+			}
+			return result;
+		}
+		function update(el, entry, rect, borderRadius, refract, frost) {
+			const { width, height } = rect;
+			if (width < 1 || height < 1) return;
+			const radius = Math.min(borderRadius || height / 2, width / 2, height / 2);
+			const rw = Math.round(width);
+			const rh = Math.round(height);
+			const rr = Math.round(radius * 10) / 10;
+			const mapKey = `${rw}:${rh}:${rr}:${refract}`;
+			const boxKey = `${rw}:${rh}:${frost}:${refract}`;
+			if (entry.key === mapKey && entry.boxKey === boxKey) return;
+			if (entry.frost !== frost) {
+				entry.frost = frost;
+				entry.softBlur.setAttribute("stdDeviation", String(frost));
+			}
+			if (entry.boxKey !== boxKey) {
+				entry.boxKey = boxKey;
+				const margin = Math.ceil(Math.max(frost * 3, (Math.min(width, height) / 2) * (refract / 100) + 2));
+				entry.filter.setAttribute("x", -margin);
+				entry.filter.setAttribute("y", -margin);
+				entry.filter.setAttribute("width", width + margin * 2);
+				entry.filter.setAttribute("height", height + margin * 2);
+			}
+			if (entry.key === mapKey) return;
+			entry.key = mapKey;
+			const built = getOrBuildOpticsMap(width, height, radius, refract, mapKey);
+			if (!built) return;
+			entry.displacement.setAttribute("scale", built.scale);
 			entry.image.setAttribute("width", width);
 			entry.image.setAttribute("height", height);
-			entry.image.setAttribute("href", canvas.toDataURL());
+			entry.image.setAttribute("href", built.href);
 			el.style.setProperty("--lm-glass-optics", `url("#${entry.filter.id}")`);
 		}
 		const resize = new ResizeObserver(() => schedule());
+		const OPTICS_IGNORE = "#main-view, .Root__main-view, .Root__nav-bar, .Root__right-sidebar, .lm-settings-shell, #lm-backdrop, #lm-glass-optics, [data-tippy-root], #context-menu, .os-scrollbar, generic-modal, .GenericModal__overlay";
+		const isOpticsNodeRelevant = (node) => {
+			if (!node || node.nodeType !== 1 || svg.contains(node)) return false;
+			if (node.closest?.(OPTICS_IGNORE)) return false;
+			if (node.closest?.("#global-nav-bar, .Root__now-playing-bar")) return true;
+			return !!node.querySelector?.("#global-nav-bar, .Root__now-playing-bar");
+		};
+		let scopedOptics = false;
 		const observer = new MutationObserver((records) => {
 			if (root.dataset.lmPanels !== "liquid" && entries.size === 0) return;
-			if (records.some((record) => !svg.contains(record.target))) schedule();
+			if (scopedOptics) {
+				schedule();
+				return;
+			}
+			for (let i = 0; i < records.length; i++) {
+				const r = records[i];
+				const t = r.target;
+				if (t?.nodeType === 1 && t.closest?.(OPTICS_IGNORE)) continue;
+				if (isOpticsNodeRelevant(t)) {
+					schedule();
+					return;
+				}
+				for (let j = 0; j < r.addedNodes.length; j++) {
+					if (isOpticsNodeRelevant(r.addedNodes[j])) {
+						schedule();
+						return;
+					}
+				}
+				for (let j = 0; j < r.removedNodes.length; j++) {
+					const n = r.removedNodes[j];
+					if (n?.nodeType === 1 && n.querySelector?.("#global-nav-bar, .Root__now-playing-bar")) {
+						schedule();
+						return;
+					}
+				}
+			}
 		});
-		const wantSvg = () => root.dataset.lmPanels === "liquid" && !solid.matches && !activeEngineConfig().disableAllBlur && glassPrefs().liquidRefract > 0;
+		const wantSvg = () => root.dataset.lmPanels === "liquid" && !mqSolid.matches && !activeEngineConfig().disableAllBlur && glassPrefs().liquidRefract > 0;
 		const syncObserver = () => {
 			const want = wantSvg() && !document.hidden;
 			if (want && !observing) {
 				if (!svg.isConnected) document.body.append(svg);
-				observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+				const navEl = document.getElementById("global-nav-bar");
+				const playEl = document.querySelector(".Root__now-playing-bar");
+				if (navEl && playEl) {
+					scopedOptics = true;
+					observer.observe(navEl, { childList: true, subtree: true });
+					observer.observe(playEl, { childList: true, subtree: true });
+				} else {
+					scopedOptics = false;
+					observer.observe(document.body, { childList: true, subtree: true });
+				}
 				observing = true;
+			} else if (want && observing && !scopedOptics) {
+				const navEl = document.getElementById("global-nav-bar");
+				const playEl = document.querySelector(".Root__now-playing-bar");
+				if (navEl && playEl) {
+					scopedOptics = true;
+					observer.disconnect();
+					observer.observe(navEl, { childList: true, subtree: true });
+					observer.observe(playEl, { childList: true, subtree: true });
+				}
 			} else if (!want && observing) {
 				observer.disconnect();
 				observing = false;
+				scopedOptics = false;
 			}
 			if (!wantSvg()) {
 				if (svg.isConnected) svg.remove();
@@ -5206,13 +6414,21 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				}
 			}
 			if (!activeSvg) return;
+			const prefs = glassPrefs();
+			const refract = prefs.liquidRefract;
+			const frost = prefs.liquidFrost;
+			const targets = [];
 			for (const el of document.querySelectorAll(selector)) {
 				// Custom app icons share their parent's material; do not create nested optical surfaces.
 				if (el.matches(".main-globalNav-link-icon") && el.closest(".custom-navlinks-scrollable_container")) continue;
+				targets.push({ el, rect: el.getBoundingClientRect(), borderRadius: parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0 });
+			}
+			for (let i = 0; i < targets.length; i++) {
+				const { el, rect, borderRadius } = targets[i];
 				if (!entries.has(el)) {
 					const filter = create("filter", { id: `lm-lens-${++serial}`, x: 0, y: 0, width: 1, height: 1, filterUnits: "userSpaceOnUse", "color-interpolation-filters": "sRGB" });
 					const image = create("feImage", { x: 0, y: 0, width: "100%", height: "100%", preserveAspectRatio: "none", result: "lens" });
-					const softBlur = create("feGaussianBlur", { in: "SourceGraphic", stdDeviation: String(glassPrefs().liquidFrost), result: "soft" });
+					const softBlur = create("feGaussianBlur", { in: "SourceGraphic", stdDeviation: String(frost), result: "soft" });
 					const displacement = create("feDisplacementMap", { in: "rimSource", in2: "lens", scale: "0", xChannelSelector: "R", yChannelSelector: "G", result: "refracted" });
 					filter.append(
 						image,
@@ -5225,10 +6441,10 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 						create("feComposite", { in: "rim", in2: "body", operator: "arithmetic", k1: "0", k2: "1", k3: "1", k4: "0" }),
 					);
 					defs.append(filter);
-					entries.set(el, { filter, image, softBlur, displacement, key: null });
+					entries.set(el, { filter, image, softBlur, displacement, key: null, boxKey: null, frost: null });
 					resize.observe(el);
 				}
-				update(el, entries.get(el));
+				update(el, entries.get(el), rect, borderRadius, refract, frost);
 			}
 		}
 		let opticsTimer = 0;
@@ -5237,7 +6453,13 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		}
 		function scheduleOptics() {
 			// Instant update for Centre Frost (no bitmap rebuild); debounce Rim Refraction bitmap rebuilds while dragging
-			for (const [, entry] of entries) entry.softBlur.setAttribute("stdDeviation", String(glassPrefs().liquidFrost));
+			const frost = glassPrefs().liquidFrost;
+			for (const [, entry] of entries) {
+				if (entry.frost !== frost) {
+					entry.frost = frost;
+					entry.softBlur.setAttribute("stdDeviation", String(frost));
+				}
+			}
 			if (opticsTimer) clearTimeout(opticsTimer);
 			opticsTimer = setTimeout(() => {
 				opticsTimer = 0;
@@ -5310,6 +6532,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		fpsCanvas: null,
 		fpsCtx: null,
 		fpsRaf: 0,
+		fpsTimer: 0,
 		fpsLast: 0,
 		defWarned: false,
 		mseWarned: false,
@@ -5339,12 +6562,14 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	function applyCanvasStyle() {
 		const blur = canvasBlur();
 		const dim = canvasDim();
-		root.style.setProperty("--lm-canvas-blur", `${blur}px`);
-		root.style.setProperty("--lm-canvas-blur-num", String(blur));
-		root.style.setProperty("--lm-canvas-dim", String(dim));
-		const downscale = activeEngineConfig().canvasDownscaleBlur;
+		const cfg = activeEngineConfig();
+		setRootPropIfChanged("--lm-canvas-blur", `${blur}px`);
+		setRootPropIfChanged("--lm-canvas-blur-num", String(blur));
+		setRootPropIfChanged("--lm-canvas-dim", String(dim));
+		const downscale = cfg.canvasDownscaleBlur;
 		const tier = blur <= 0 ? "sharp" : !downscale ? "full" : blur >= 30 ? "ultra" : blur >= 10 ? "high" : "mid";
-		if (root.dataset.lmCanvasTier !== tier) root.dataset.lmCanvasTier = tier;
+		setRootDataIfChanged("lmCanvasTier", tier);
+		setRootDataIfChanged("lmCanvasNofilter", blur <= 0 && cfg.canvasSaturation === 100 ? "1" : "0");
 	}
 
 	function setCanvasBlur(value) {
@@ -5384,18 +6609,33 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				safe(() => onInput(profileDefault(prefKey)));
 				onUpdate();
 			});
+			let canvasSliderRaf = 0;
+			let pendingCanvasVal = null;
 			input.addEventListener("input", () => {
-				safe(() => onInput(Number(input.value)));
-				readout.textContent = format(getValue());
-				onUpdate();
+				const v = Number(input.value);
+				readout.textContent = format(v);
+				pendingCanvasVal = v;
+				if (!canvasSliderRaf) {
+					canvasSliderRaf = requestAnimationFrame(() => {
+						canvasSliderRaf = 0;
+						if (pendingCanvasVal === null) return;
+						const val = pendingCanvasVal;
+						pendingCanvasVal = null;
+						safe(() => onInput(val));
+						onUpdate();
+					});
+				}
 			});
 			row.append(head, input);
 			node.append(row);
 			return () => {
 				const v = getValue();
-				input.value = String(v);
-				readout.textContent = format(v);
-				title.title = `${hint} Double-click to reset to ${format(profileDefault(prefKey))}.`;
+				const vStr = String(v);
+				if (input.value !== vStr) input.value = vStr;
+				const text = format(v);
+				if (readout.textContent !== text) readout.textContent = text;
+				const nextTitle = `${hint} Double-click to reset to ${format(profileDefault(prefKey))}.`;
+				if (title.title !== nextTitle) title.title = nextTitle;
 			};
 		};
 		const syncBlur = makeSlider("canvasBlur", "Blur", 0, 60, 1, canvasBlur, (v) => `${v}px`, setCanvasBlur, "Background Canvas video blur.");
@@ -5555,7 +6795,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	function syncSidebarCanvasVideos() {
 		const suppress = shouldSuppressSidebarCanvas();
 		const sVal = suppress ? "1" : "0";
-		if (root.dataset.lmSuppressSidebarCanvas !== sVal) root.dataset.lmSuppressSidebarCanvas = sVal;
+		setRootDataIfChanged("lmSuppressSidebarCanvas", sVal);
 		const sidebar = document.querySelector(".Root__right-sidebar");
 		if (!sidebar) return;
 		const videos = sidebar.querySelectorAll("video");
@@ -5613,6 +6853,10 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			cancelAnimationFrame(canvasState.fpsRaf);
 			canvasState.fpsRaf = 0;
 		}
+		if (canvasState.fpsTimer) {
+			clearTimeout(canvasState.fpsTimer);
+			canvasState.fpsTimer = 0;
+		}
 		canvasState.fpsLast = 0;
 		canvasState.wrap?.classList.remove("lm-video-fps-capped");
 		if (canvasState.fpsCanvas) {
@@ -5653,32 +6897,55 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const c = canvasState.fpsCanvas;
 			const ctx = canvasState.fpsCtx;
 			if (!v || !c || !ctx || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
-			if (c.width !== v.videoWidth || c.height !== v.videoHeight) {
-				c.width = v.videoWidth;
-				c.height = v.videoHeight;
+			const blur = canvasBlur();
+			const downscale = activeEngineConfig().canvasDownscaleBlur;
+			const maxW = !downscale || blur < 10 ? v.videoWidth : blur >= 30 ? 240 : 360;
+			const targetW = Math.min(v.videoWidth, maxW);
+			const targetH = Math.max(1, Math.round((v.videoHeight / v.videoWidth) * targetW));
+			if (c.width !== targetW || c.height !== targetH) {
+				c.width = targetW;
+				c.height = targetH;
 			}
 			try {
-				ctx.drawImage(v, 0, 0, c.width, c.height);
+				ctx.drawImage(v, 0, 0, targetW, targetH);
 			} catch {
 				stopCanvasFpsLoop();
 			}
 		};
-		drawFrame();
-		if (!canvasState.fpsRaf) {
-			const step = (now) => {
-				canvasState.fpsRaf = 0;
-				const fps = Math.max(0, Math.min(60, Math.round(activeEngineConfig().canvasFps || 0)));
-				if (fps <= 0 || !shouldPlayCanvasVideo()) {
+		const scheduleNextStep = (fps) => {
+			if (canvasState.fpsRaf || canvasState.fpsTimer) return;
+			if (fps >= 55) {
+				canvasState.fpsRaf = requestAnimationFrame(step);
+				return;
+			}
+			const wait = Math.max(4, Math.floor(1000 / fps - 4));
+			canvasState.fpsTimer = setTimeout(() => {
+				canvasState.fpsTimer = 0;
+				const curFps = Math.max(0, Math.min(60, Math.round(activeEngineConfig().canvasFps || 0)));
+				if (curFps <= 0 || !shouldPlayCanvasVideo()) {
 					stopCanvasFpsLoop();
 					return;
 				}
 				canvasState.fpsRaf = requestAnimationFrame(step);
-				if (now - canvasState.fpsLast < 1000 / fps - 2) return;
-				canvasState.fpsLast = now;
-				drawFrame();
-			};
-			canvasState.fpsRaf = requestAnimationFrame(step);
-		}
+			}, wait);
+		};
+		const step = (now) => {
+			canvasState.fpsRaf = 0;
+			const fps = Math.max(0, Math.min(60, Math.round(activeEngineConfig().canvasFps || 0)));
+			if (fps <= 0 || !shouldPlayCanvasVideo()) {
+				stopCanvasFpsLoop();
+				return;
+			}
+			if (fps >= 55 && now - canvasState.fpsLast < 1000 / fps - 2) {
+				canvasState.fpsRaf = requestAnimationFrame(step);
+				return;
+			}
+			canvasState.fpsLast = now;
+			drawFrame();
+			scheduleNextStep(fps);
+		};
+		drawFrame();
+		scheduleNextStep(capFps);
 	}
 
 	function syncCanvasPlayback() {
@@ -6669,7 +7936,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 	const vivyDim = () => clampVivyDim(activePerfPrefs().vivyDim, profileDefault("vivyDim"));
 
 	function applyVivyPreviewStyle() {
-		root.style.setProperty("--lm-vivy-dim", String(vivyDim()));
+		setRootPropIfChanged("--lm-vivy-dim", String(vivyDim()));
 	}
 
 	// Applies vivy's exact Picture filter (brightness, SVG gamma contrast, saturation, screen transparency)
@@ -7000,10 +8267,22 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			safe(() => setVivyDim(profileDefault("vivyDim")));
 			onUpdate();
 		});
+		let dimRaf = 0;
+		let pendingDim = null;
 		dimInput.addEventListener("input", () => {
-			safe(() => setVivyDim(Number(dimInput.value)));
-			dimReadout.textContent = vivyDim().toFixed(2);
-			onUpdate();
+			const v = Number(dimInput.value);
+			dimReadout.textContent = v.toFixed(2);
+			pendingDim = v;
+			if (!dimRaf) {
+				dimRaf = requestAnimationFrame(() => {
+					dimRaf = 0;
+					if (pendingDim === null) return;
+					const val = pendingDim;
+					pendingDim = null;
+					safe(() => setVivyDim(val));
+					onUpdate();
+				});
+			}
 		});
 		dimRow.append(dimHead, dimInput);
 		node.append(dimRow);
@@ -7165,8 +8444,25 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		canvasState.focused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
 		applyCanvasStyle();
 		ensureCanvasLayer();
-		const scheduleDomCheck = () => {
-			if (!canvasState.spicyTimer && !document.hidden && canvasState.focused) {
+		const SPICY_IGNORE_CLOSEST = "#main-view, .Root__main-view, .Root__nav-bar, #Desktop_LeftSidebar_Id, .lm-settings-shell, #lm-backdrop, #lm-glass-optics, [data-tippy-root], #context-menu, .Root__now-playing-bar, .os-scrollbar, generic-modal, .GenericModal__overlay";
+		const isSpicyMutationRelevant = (records) => {
+			if (!records) return true;
+			const isSpicyNode = (n) => n?.nodeType === 1 && (n.id === "SpicyLyricsPage" || n.id === "SpicyLyricsNPVCard");
+			for (let i = 0; i < records.length; i++) {
+				const r = records[i];
+				const t = r.target;
+				if (t?.nodeType === 1 && !t.closest?.(SPICY_IGNORE_CLOSEST)) return true;
+				for (let j = 0; j < r.addedNodes.length; j++) {
+					if (isSpicyNode(r.addedNodes[j])) return true;
+				}
+				for (let j = 0; j < r.removedNodes.length; j++) {
+					if (isSpicyNode(r.removedNodes[j])) return true;
+				}
+			}
+			return false;
+		};
+		const scheduleDomCheck = (records) => {
+			if (!canvasState.spicyTimer && !document.hidden && canvasState.focused && isSpicyMutationRelevant(records)) {
 				canvasState.spicyTimer = setTimeout(() => {
 					canvasState.spicyTimer = 0;
 					safe(checkSpicyLyrics);
@@ -7284,6 +8580,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			}
 		}, { signal });
 		window.addEventListener("beforeunload", cleanupCanvas, { signal });
+		window.addEventListener("beforeunload", flushPerfSettingsStore, { signal });
+		window.addEventListener("pagehide", flushPerfSettingsStore, { signal });
 		window.addEventListener("online", () => {
 			if (canvasState.destroyed) return;
 			if (backgroundMode() === "canvas") safe(() => loadCanvasForItem(currentItem()));
@@ -7302,11 +8600,9 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const target = onBat ? defaults.battery : defaults.ac;
 			if (target && target !== "none" && perfProfile() !== target) {
 				safe(() => setPerfProfile(target));
-			} else if (changed && (perfProfile() === "custom" || activeEngineConfig().onBatteryAction !== "play")) {
-				if (perfProfile() === "custom") {
-					const savedBg = readPerfSettingsStore()[customStoreKeyForSlot(liveCustomSlot())]?.bgMode;
-					if (BG_MODES.some(([m]) => m === savedBg)) store(BG_KEY, savedBg);
-				}
+			} else if (changed && perfProfile() === "custom") {
+				const savedBg = readPerfSettingsStore()[customStoreKeyForSlot(liveCustomSlot())]?.bgMode;
+				if (BG_MODES.some(([m]) => m === savedBg)) store(BG_KEY, savedBg);
 				safe(() => applyPerfProfile(true));
 			}
 			refreshSettingsMenu();
@@ -7390,8 +8686,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		safe(startGlassSwell);
 		safe(startGlassKnobs);
 		applyMode();
-		matchMedia(LIGHT_QUERY).addEventListener("change", () => safe(applyMode));
-		matchMedia(SOLID_SURFACES_QUERY).addEventListener("change", () => {
+		mqLight.addEventListener("change", () => safe(applyMode));
+		mqSolid.addEventListener("change", () => {
 			safe(applyGlassStyle);
 			safe(applyAccent);
 		});
@@ -7468,7 +8764,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			return;
 		}
 		const markPage = (location) => {
-			root.dataset.lmPage = pageKind(location?.pathname);
+			setRootDataIfChanged("lmPage", pageKind(location?.pathname));
+			safe(syncStuckHeaders);
 			safe(checkSpicyLyrics);
 			safe(syncVisualizer);
 		};
