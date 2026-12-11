@@ -6539,6 +6539,11 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		onBatteryChange: null,
 		deferredLoad: false,
 		sidebarHooked: new WeakSet(),
+		sidebarSyncHooked: new WeakSet(),
+		sidebarSyncTimer: 0,
+		sidebarSyncTarget: null,
+		sidebarSyncLastSnapAt: 0,
+		sidebarSyncDriftMs: null,
 		spicyOpen: false,
 		sidebarPaused: false,
 		spicyObserver: null,
@@ -6746,6 +6751,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const video = canvasState.videos[index];
 		if (video) {
 			try {
+				video.playbackRate = 1;
 				video.pause();
 				video.classList.remove("is-visible");
 				video.removeAttribute("src");
@@ -6876,37 +6882,251 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		);
 	}
 
+	const SIDEBAR_SYNC_INTERVAL_MS = 500;
+	const SIDEBAR_SYNC_DEADBAND_S = 0.035;
+	const SIDEBAR_SYNC_SNAP_S = 0.25;
+	const SIDEBAR_SYNC_FORCE_SNAP_S = 0.08;
+	const SIDEBAR_SYNC_SNAP_COOLDOWN_MS = 900;
+	const SIDEBAR_SYNC_FORCE_COOLDOWN_MS = 150;
+
+	function collectSidebarVideos() {
+		const out = [];
+		const addFrom = (container) => {
+			if (!container || !container.isConnected) return;
+			const videos = container.querySelectorAll("video");
+			for (let i = 0; i < videos.length; i++) {
+				const v = videos[i];
+				if (!v || v.closest?.("#lm-backdrop") || out.includes(v)) continue;
+				out.push(v);
+			}
+		};
+		addFrom(document.querySelector(".Root__right-sidebar"));
+		const spicyPage = document.getElementById("SpicyLyricsPage");
+		if (spicyPage && isSpicyLyricsPageVisible(spicyPage) && isSpicyPageInSidebar(spicyPage)) {
+			addFrom(spicyPage);
+		}
+		return out;
+	}
+
+	function isSidebarVideoVisible(v) {
+		try {
+			if (!v || !v.isConnected) return false;
+			const st = getComputedStyle(v);
+			if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) <= 0.05) return false;
+			const r = v.getBoundingClientRect?.();
+			return !!(r && r.width > 10 && r.height > 10);
+		} catch {
+			return false;
+		}
+	}
+
+	function areVideoDurationsCompatible(bgDur, sbDur) {
+		if (!Number.isFinite(bgDur) || bgDur <= 0.5 || !Number.isFinite(sbDur) || sbDur <= 0.5) return false;
+		return Math.abs(bgDur - sbDur) <= Math.max(0.35, Math.min(bgDur, sbDur) * 0.06);
+	}
+
+	function isVideoTimeSeekable(video, target) {
+		if (!video || !Number.isFinite(target) || target < 0) return false;
+		try {
+			const ranges = video.seekable;
+			if (ranges && typeof ranges.length === "number") {
+				if (ranges.length === 0) return false;
+				for (let i = 0; i < ranges.length; i++) {
+					if (target >= ranges.start(i) - 0.02 && target <= ranges.end(i) + 0.02) return true;
+				}
+				return false;
+			}
+		} catch {}
+		return Number.isFinite(video.duration) && target <= video.duration;
+	}
+
+	function computeCircularVideoDrift(bgTime, sbTime, bgDur, sbDur) {
+		const period = Math.min(bgDur, sbDur);
+		const bgPos = ((bgTime % period) + period) % period;
+		const sbPos = ((sbTime % period) + period) % period;
+		let diff = sbPos - bgPos;
+		if (diff > period / 2) diff -= period;
+		if (diff < -period / 2) diff += period;
+		return diff;
+	}
+
+	function findSyncableSidebarVideo(bgVideo) {
+		if (!bgVideo || bgVideo.readyState < 2 || !Number.isFinite(bgVideo.duration) || bgVideo.duration <= 0.5) return null;
+		const cached = canvasState.sidebarSyncTarget;
+		if (
+			cached &&
+			!cached.paused &&
+			!cached.ended &&
+			cached.readyState >= 2 &&
+			isSidebarVideoVisible(cached) &&
+			areVideoDurationsCompatible(bgVideo.duration, cached.duration) &&
+			!cached.closest?.('[data-testid*="music-video"], [data-testid*="related-music-video"]')
+		) {
+			return cached;
+		}
+		const videos = collectSidebarVideos();
+		const bgSrc = bgVideo.currentSrc || bgVideo.src || "";
+		let best = null;
+		let bestScore = -Infinity;
+		for (let i = 0; i < videos.length; i++) {
+			const v = videos[i];
+			if (v.paused || v.ended || v.readyState < 2) continue;
+			if (!isSidebarVideoVisible(v)) continue;
+			if (!areVideoDurationsCompatible(bgVideo.duration, v.duration)) continue;
+			if (v.closest?.('[data-testid*="music-video"], [data-testid*="related-music-video"]')) continue;
+			const vSrc = v.currentSrc || v.src || "";
+			const srcMatch = bgSrc && vSrc && !bgSrc.startsWith("blob:") && !vSrc.startsWith("blob:") && bgSrc === vSrc ? 1 : 0;
+			const durDiff = Math.abs(bgVideo.duration - v.duration);
+			const r = v.getBoundingClientRect?.();
+			const area = r ? r.width * r.height : 0;
+			const score = srcMatch * 1e6 - durDiff * 1e4 + Math.min(area, 5e5) * 0.001;
+			if (score > bestScore) {
+				bestScore = score;
+				best = v;
+			}
+		}
+		return best;
+	}
+
+	function resetBgPlaybackRate() {
+		for (let i = 0; i < canvasState.videos.length; i++) {
+			const v = canvasState.videos[i];
+			if (v && v.playbackRate !== 1) {
+				try {
+					v.playbackRate = 1;
+				} catch {}
+			}
+		}
+	}
+
+	function stopSidebarVideoSync() {
+		if (canvasState.sidebarSyncTimer) {
+			clearTimeout(canvasState.sidebarSyncTimer);
+			canvasState.sidebarSyncTimer = 0;
+		}
+		canvasState.sidebarSyncTarget = null;
+		canvasState.sidebarSyncDriftMs = null;
+		resetBgPlaybackRate();
+	}
+
+	function syncBgVideoToSidebar(forceSnap = false) {
+		if (canvasState.destroyed || !shouldPlayCanvasVideo() || shouldSuppressSidebarCanvas()) {
+			stopSidebarVideoSync();
+			return false;
+		}
+		const bgVideo = canvasState.videos[canvasState.slot];
+		if (!bgVideo || bgVideo.paused || bgVideo.readyState < 2 || !Number.isFinite(bgVideo.duration) || bgVideo.duration <= 0.5) {
+			stopSidebarVideoSync();
+			return false;
+		}
+		const sbVideo = findSyncableSidebarVideo(bgVideo);
+		if (!sbVideo) {
+			stopSidebarVideoSync();
+			return false;
+		}
+		canvasState.sidebarSyncTarget = sbVideo;
+		const diff = computeCircularVideoDrift(bgVideo.currentTime, sbVideo.currentTime, bgVideo.duration, sbVideo.duration);
+		canvasState.sidebarSyncDriftMs = Math.round(diff * 1000);
+		if (bgVideo.seeking) return true;
+		const absDiff = Math.abs(diff);
+		const snapThreshold = forceSnap ? SIDEBAR_SYNC_FORCE_SNAP_S : SIDEBAR_SYNC_SNAP_S;
+		if (absDiff > snapThreshold) {
+			const now = performance.now();
+			const cooldown = forceSnap ? SIDEBAR_SYNC_FORCE_COOLDOWN_MS : SIDEBAR_SYNC_SNAP_COOLDOWN_MS;
+			if (now - canvasState.sidebarSyncLastSnapAt >= cooldown) {
+				const rawTarget = ((sbVideo.currentTime % bgVideo.duration) + bgVideo.duration) % bgVideo.duration;
+				const target = Math.max(0, Math.min(bgVideo.duration - 0.04, rawTarget));
+				if (isVideoTimeSeekable(bgVideo, target)) {
+					try {
+						bgVideo.playbackRate = 1;
+						bgVideo.currentTime = target;
+						canvasState.sidebarSyncLastSnapAt = now;
+						canvasState.sidebarSyncDriftMs = 0;
+					} catch {}
+				}
+			}
+			return true;
+		}
+		if (absDiff > SIDEBAR_SYNC_DEADBAND_S) {
+			const rate = Math.max(0.92, Math.min(1.08, 1 + diff * 0.65));
+			if (Math.abs(bgVideo.playbackRate - rate) >= 0.005) {
+				try {
+					bgVideo.playbackRate = rate;
+				} catch {}
+			}
+			return true;
+		}
+		if (bgVideo.playbackRate !== 1) {
+			try {
+				bgVideo.playbackRate = 1;
+			} catch {}
+		}
+		return true;
+	}
+
+	function syncSidebarVideoLoop(forceSnap = false) {
+		const synced = syncBgVideoToSidebar(forceSnap);
+		if (!synced) {
+			stopSidebarVideoSync();
+			return;
+		}
+		if (!canvasState.sidebarSyncTimer) {
+			canvasState.sidebarSyncTimer = setTimeout(() => {
+				canvasState.sidebarSyncTimer = 0;
+				safe(() => syncSidebarVideoLoop(false));
+			}, SIDEBAR_SYNC_INTERVAL_MS);
+		}
+	}
+
 	// Avoid decoding a second copy of the Canvas video inside Spotify's Right Sidebar (Now Playing panel)
 	// while the full-window Canvas background is active. Pausing keeps frame 0/poster intact with 0% CPU decode.
 	function syncSidebarCanvasVideos() {
 		const suppress = shouldSuppressSidebarCanvas();
 		const sVal = suppress ? "1" : "0";
 		setRootDataIfChanged("lmSuppressSidebarCanvas", sVal);
-		const sidebar = document.querySelector(".Root__right-sidebar");
-		if (!sidebar) return;
-		const videos = sidebar.querySelectorAll("video");
-		for (let i = 0; i < videos.length; i++) {
-			const v = videos[i];
-			if (v.closest("#SpicyLyricsPage")) continue;
-			if (!canvasState.sidebarHooked.has(v)) {
-				canvasState.sidebarHooked.add(v);
-				v.addEventListener("play", () => {
-					if (shouldSuppressSidebarCanvas()) {
+		const allSidebarVideos = collectSidebarVideos();
+		for (let i = 0; i < allSidebarVideos.length; i++) {
+			const v = allSidebarVideos[i];
+			if (!canvasState.sidebarSyncHooked.has(v)) {
+				canvasState.sidebarSyncHooked.add(v);
+				const onSbReadyOrSeek = () => {
+					if (!canvasState.destroyed && !shouldSuppressSidebarCanvas()) safe(() => syncSidebarVideoLoop(true));
+				};
+				const onSbPauseOrEmpty = () => {
+					if (canvasState.sidebarSyncTarget === v) safe(() => syncSidebarVideoLoop(false));
+				};
+				v.addEventListener("playing", onSbReadyOrSeek);
+				v.addEventListener("loadeddata", onSbReadyOrSeek);
+				v.addEventListener("seeked", onSbReadyOrSeek);
+				v.addEventListener("pause", onSbPauseOrEmpty);
+				v.addEventListener("emptied", onSbPauseOrEmpty);
+			}
+			if (!v.closest("#SpicyLyricsPage") && v.closest(".Root__right-sidebar")) {
+				if (!canvasState.sidebarHooked.has(v)) {
+					canvasState.sidebarHooked.add(v);
+					v.addEventListener("play", () => {
+						if (shouldSuppressSidebarCanvas()) {
+							try {
+								v.pause();
+							} catch {}
+						}
+					});
+				}
+				if (suppress) {
+					if (!v.paused) {
 						try {
 							v.pause();
 						} catch {}
 					}
-				});
-			}
-			if (suppress) {
-				if (!v.paused) {
-					try {
-						v.pause();
-					} catch {}
+				} else if (v.paused && Spicetify.Player.isPlaying?.() && !document.hidden) {
+					v.play().catch(() => {});
 				}
-			} else if (v.paused && Spicetify.Player.isPlaying?.() && !document.hidden) {
-				v.play().catch(() => {});
 			}
+		}
+		if (suppress || !shouldPlayCanvasVideo() || allSidebarVideos.length === 0) {
+			stopSidebarVideoSync();
+		} else {
+			syncSidebarVideoLoop(false);
 		}
 	}
 
@@ -7058,6 +7278,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		}
 		syncCanvasFpsLoop();
 		syncSidebarCanvasVideos();
+		if (play && activeVideo?.readyState >= 2) safe(() => syncBgVideoToSidebar(true));
 		syncAnimation();
 	}
 
@@ -7078,6 +7299,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		canvasState.loadedQuality = null;
 		canvasState.loadedUpc = null;
 		stopCanvasFpsLoop();
+		stopSidebarVideoSync();
 		ensureFallbackBackdrop();
 		backdrop().classList.remove("lm-canvas-active");
 		if (wasActive) safe(applyAccent);
@@ -7611,6 +7833,9 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			canvasState.activeErrorCleanup = () => incoming.removeEventListener("error", onMidLoopError);
 		}
 
+		if (shouldPlayCanvasVideo() && !shouldSuppressSidebarCanvas()) {
+			safe(() => syncBgVideoToSidebar(true));
+		}
 		backdrop().classList.toggle("lm-canvas-active", isCanvasBackdropVisible());
 		incoming.classList.add("is-visible");
 		outgoing?.classList.remove("is-visible");
@@ -7623,6 +7848,11 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			} catch {}
 		}
 		syncCanvasFpsLoop();
+		if (shouldPlayCanvasVideo()) {
+			safe(() => syncSidebarVideoLoop(true));
+		} else {
+			stopSidebarVideoSync();
+		}
 
 		safe(applyAccent);
 		refreshSettingsMenu();
@@ -7887,6 +8117,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		canvasState.battery = null;
 		canvasState.onBatteryChange = null;
 		stopCanvasFpsLoop();
+		stopSidebarVideoSync();
 		releaseVideoSlot(0);
 		releaseVideoSlot(1);
 		canvasState.wrap?.remove();
@@ -8637,6 +8868,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 					canvasState.activeErrorCleanup?.();
 					canvasState.activeErrorCleanup = null;
 					clearCanvasTimers();
+					stopSidebarVideoSync();
 					releaseVideoSlot(0);
 					releaseVideoSlot(1);
 					canvasState.active = false;
@@ -8762,6 +8994,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			spicyLyricsOpen: canvasState.spicyOpen,
 			sidebarPaused: canvasState.sidebarPaused,
 			keepBgWithSidebar: activeEngineConfig().keepBgWithSidebar,
+			sidebarSynced: !!canvasState.sidebarSyncTarget,
+			sidebarDriftMs: canvasState.sidebarSyncDriftMs,
 			error: canvasState.last.error,
 		};
 		const statusLabel = report.active ? `${report.source} playing` : report.error || report.motionError ? `fallback (${report.error || report.motionError})` : "fallback (animated)";
