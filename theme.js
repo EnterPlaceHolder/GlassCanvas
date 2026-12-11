@@ -1685,7 +1685,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			canvasQuality: "max",
 			canvasFps: 0,
 			motionArtworkEnabled: true,
-			suppressSidebarCanvas: true,
+			suppressSidebarCanvas: false,
 			canvasDownscaleBlur: true,
 			canvasCacheTracks: 6,
 			canvasCacheMb: 8,
@@ -2450,10 +2450,10 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				cpu -= 2;
 				mem -= 4;
 			}
-			if (!cfg.suppressSidebarCanvas) {
-				gpu += 12;
-				cpu += 18;
-				mem += 14;
+			if (cfg.suppressSidebarCanvas) {
+				gpu -= 12;
+				cpu -= 18;
+				mem -= 14;
 			}
 			if (p.canvasBlur === 0) {
 				gpu -= 6;
@@ -3056,6 +3056,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		applyCustomThemeTokens();
 		applyGlassStyle();
 		applyCanvasStyle();
+		safe(syncSidebarCanvasVideos);
 		applyVivyPreviewStyle();
 		applyKawarpOptions();
 		safe(applyAccent);
