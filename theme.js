@@ -1402,14 +1402,57 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		return state.mode === "light" ? darker : brighter;
 	}
 
+	let accentTintFlood = null;
+	let lastAccentTintHex = null;
+	function syncAccentTintFilter(hex) {
+		if (typeof document === "undefined") return;
+		const host = document.body || document.documentElement;
+		if (!host) return;
+		if (!accentTintFlood || !accentTintFlood.isConnected) {
+			const ns = "http://www.w3.org/2000/svg";
+			let svg = document.getElementById("lm-accent-tint-svg");
+			if (!svg) {
+				svg = document.createElementNS(ns, "svg");
+				svg.id = "lm-accent-tint-svg";
+				svg.setAttribute("aria-hidden", "true");
+				svg.setAttribute("style", "position:fixed;width:0;height:0;overflow:hidden;pointer-events:none");
+				const defs = document.createElementNS(ns, "defs");
+				const filter = document.createElementNS(ns, "filter");
+				filter.id = "lm-accent-tint";
+				filter.setAttribute("color-interpolation-filters", "sRGB");
+				const flood = document.createElementNS(ns, "feFlood");
+				flood.id = "lm-accent-tint-flood";
+				flood.setAttribute("result", "flood");
+				const comp = document.createElementNS(ns, "feComposite");
+				comp.setAttribute("in", "flood");
+				comp.setAttribute("in2", "SourceAlpha");
+				comp.setAttribute("operator", "in");
+				filter.append(flood, comp);
+				defs.append(filter);
+				svg.append(defs);
+				host.append(svg);
+			}
+			accentTintFlood = svg.querySelector("#lm-accent-tint-flood");
+		}
+		if (accentTintFlood) {
+			if (lastAccentTintHex !== hex) {
+				lastAccentTintHex = hex;
+				accentTintFlood.setAttribute("flood-color", hex);
+			}
+			setRootDataIfChanged("lmAccentFilter", "1");
+		}
+	}
+
 	function applyAccent() {
 		const background = applySurfaces();
 		const cfg = activeEngineConfig();
 		const picked = cfg.dynamicAccent ? (pickAccent(state.swatches, state.mode) || FALLBACK_ACCENT) : (parseColor(cfg.customAccentHex) || FALLBACK_ACCENT);
 		const accent = ensureContrast(picked, background, cfg.accentMinContrast || MIN_CONTRAST);
 		state.accent = accent;
-		setRootPropIfChanged("--lm-accent", toHex(accent));
+		const accentHex = toHex(accent);
+		setRootPropIfChanged("--lm-accent", accentHex);
 		setRootPropIfChanged("--lm-on-accent", toHex(onAccent(accent)));
+		syncAccentTintFilter(accentHex);
 		for (const name of ["button", "button-active", "notification"]) setSpice(name, accent);
 	}
 
@@ -1463,6 +1506,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		incoming.classList.add("is-visible");
 		layers[state.layer].classList.remove("is-visible");
 		state.layer = 1 - state.layer;
+		safe(() => windowControlsState.sample?.());
 	}
 
 	// ---- Kawarp background (WebGL), tuned like Spicy Lyrics' "Dynamic (Kawarp)" background: same options, same
@@ -1560,6 +1604,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		}
 	}
 	let refreshSettingsMenu = () => {};
+	let activeSettingsTeardown = null;
 	const perfProfile = () => storedChoice(PERF_KEY, PERF_MODES);
 	const appearanceMode = () => storedChoice(APPEARANCE_KEY, APPEARANCE_MODES);
 	const backgroundMode = () => storedChoice(BG_KEY, BG_MODES);
@@ -2912,6 +2957,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 
 	function setKawarpActive(active) {
 		backdrop().classList.toggle("lm-kawarp", active);
+		safe(() => windowControlsState.sample?.());
 	}
 
 	// Kawarp's own start() runs an uncapped requestAnimationFrame loop: the theme renders from its own capped loop.
@@ -3553,6 +3599,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				activeModal = null;
 			}
 			delete root.dataset.lmPeeking;
+			safe(refreshSettingsMenu);
 			window.removeEventListener("pointerup", endPeek, true);
 			window.removeEventListener("pointercancel", endPeek, true);
 			window.removeEventListener("mouseup", endPeek, true);
@@ -5171,6 +5218,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		let mirrorRaf = 0;
 		let mirrorTimer = 0;
 		let visBound = false;
+		let hasConnected = false;
 		let lastArtUrl = null;
 		let lastTrackText = "";
 		let lastArtistText = "";
@@ -5234,6 +5282,10 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		};
 
 		const canMirrorNow = () => wrap.isConnected && !wrap.hidden && document.visibilityState === "visible" && root.dataset.lmPeeking !== "1";
+		const wantsLiveRetry = () => {
+			const bg = backgroundMode();
+			return (bg === "canvas" && canvasState.active) || (bg === "visualizer" && vivyState.active);
+		};
 
 		const stopMirror = (unbindVis = false) => {
 			if (mirrorRaf) {
@@ -5251,7 +5303,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			if (liveCanvas.dataset.active !== "0") liveCanvas.dataset.active = "0";
 		};
 
-		const scheduleNextMirror = () => {
+		const scheduleNextMirror = (delay = 80) => {
 			if (mirrorTimer || mirrorRaf || !canMirrorNow()) return;
 			mirrorTimer = setTimeout(() => {
 				mirrorTimer = 0;
@@ -5260,7 +5312,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 					return;
 				}
 				mirrorRaf = requestAnimationFrame(mirrorStep);
-			}, 80);
+			}, delay);
 		};
 
 		const onMirrorVisibility = () => {
@@ -5274,29 +5326,67 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 
 		const mirrorStep = () => {
 			mirrorRaf = 0;
+			if (wrap.isConnected) hasConnected = true;
 			if (!canMirrorNow()) {
 				stopMirror(!wrap.isConnected);
 				return;
 			}
 			const src = getLiveSource();
 			if (!src) {
-				stopMirror(false);
+				if (wantsLiveRetry()) {
+					if (!visBound) {
+						visBound = true;
+						document.addEventListener("visibilitychange", onMirrorVisibility);
+					}
+					if (liveCanvas.dataset.active !== "0") liveCanvas.dataset.active = "0";
+					scheduleNextMirror(250);
+				} else {
+					stopMirror(false);
+				}
 				return;
 			}
 			const ok = drawLiveFrame(src);
 			const nextActive = ok ? "1" : "0";
 			if (liveCanvas.dataset.active !== nextActive) liveCanvas.dataset.active = nextActive;
-			scheduleNextMirror();
+			scheduleNextMirror(80);
 		};
 
 		const syncMirrorLoop = () => {
+			if (wrap.isConnected) hasConnected = true;
 			if (!canMirrorNow()) {
+				if (mirrorRaf) {
+					cancelAnimationFrame(mirrorRaf);
+					mirrorRaf = 0;
+				}
+				if (mirrorTimer) {
+					clearTimeout(mirrorTimer);
+					mirrorTimer = 0;
+				}
+				if (!wrap.isConnected && !hasConnected) {
+					if (visBound) {
+						visBound = false;
+						document.removeEventListener("visibilitychange", onMirrorVisibility);
+					}
+					const src = getLiveSource();
+					const nextActive = src && drawLiveFrame(src) ? "1" : "0";
+					if (liveCanvas.dataset.active !== nextActive) liveCanvas.dataset.active = nextActive;
+					return;
+				}
 				stopMirror(!wrap.isConnected);
 				return;
 			}
 			const src = getLiveSource();
 			if (!src) {
-				stopMirror(false);
+				if (wantsLiveRetry()) {
+					if (!visBound) {
+						visBound = true;
+						document.addEventListener("visibilitychange", onMirrorVisibility);
+					}
+					if (liveCanvas.dataset.active !== "0") liveCanvas.dataset.active = "0";
+					scheduleNextMirror(250);
+				} else {
+					stopMirror(false);
+				}
 				return;
 			}
 			if (!visBound) {
@@ -5306,7 +5396,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const ok = drawLiveFrame(src);
 			const nextActive = ok ? "1" : "0";
 			if (liveCanvas.dataset.active !== nextActive) liveCanvas.dataset.active = nextActive;
-			scheduleNextMirror();
+			scheduleNextMirror(80);
 		};
 
 		const sync = () => {
@@ -5339,7 +5429,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const url = state.backdropUrl || "";
 			if (url !== lastArtUrl) {
 				lastArtUrl = url;
-				const bgImg = url ? `url("${url}")` : "none";
+				const bgImg = url ? `url("${url}")` : "";
 				art.style.backgroundImage = bgImg;
 				cover.style.backgroundImage = bgImg;
 				heroArt.style.backgroundImage = bgImg;
@@ -5453,6 +5543,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			if (customPage) customPage.node.hidden = true;
 			box.hidden = false;
 			if (previewCtrl.node.parentElement !== mainPreviewCol) mainPreviewCol.append(previewCtrl.node);
+			previewCtrl.sync();
 			requestAnimationFrame(() => shell.isConnected && update(false));
 		};
 
@@ -5473,8 +5564,9 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				button.type = "button";
 				button.setAttribute("role", "radio");
 				button.addEventListener("click", () => {
+					const wasCustom = isPerf && current() === "custom";
 					safe(() => apply(id));
-					if (isPerf && id === "custom") showCustomPage();
+					if (isPerf && id === "custom" && wasCustom) showCustomPage();
 					else update(false);
 				});
 				group.append(button);
@@ -5573,8 +5665,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			const lens = segmentedLens(group, buttons.map(([, button]) => button), (index) => {
 				const chosen = modes[index][0];
 				safe(() => apply(chosen));
-				if (isPerf && chosen === "custom") showCustomPage();
-				else update(false);
+				update(false);
 			});
 			return (skipLens = false) => {
 				buttons.forEach(([id, button]) => button.setAttribute("aria-checked", String(id === current())));
@@ -5665,26 +5756,39 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		shell.append(box);
 
 		let lastObservedWidth = 0;
+		let resizeObserving = false;
+		let mountRaf = 0;
+		let mountFollowupRaf = 0;
 		const resizeObs = typeof ResizeObserver === "function"
 			? new ResizeObserver((entries) => {
-				if (!shell.isConnected) {
+				if (wasConnected && !shell.isConnected) {
+					resizeObserving = false;
 					resizeObs.disconnect();
 					return;
 				}
+				if (!shell.isConnected) return;
 				const w = entries[0]?.contentRect?.width || 0;
 				if (!w || Math.abs(w - lastObservedWidth) < 2) return;
 				lastObservedWidth = w;
 				if (!box.hidden) scheduleUpdate(false);
 			})
 			: null;
-		resizeObs?.observe(shell);
 
 		const cleanup = () => {
+			if (mountRaf) {
+				cancelAnimationFrame(mountRaf);
+				mountRaf = 0;
+			}
+			if (mountFollowupRaf) {
+				cancelAnimationFrame(mountFollowupRaf);
+				mountFollowupRaf = 0;
+			}
 			if (updateRaf) {
 				cancelAnimationFrame(updateRaf);
 				updateRaf = 0;
 			}
 			previewCtrl.stop();
+			resizeObserving = false;
 			resizeObs?.disconnect();
 		};
 
@@ -5726,13 +5830,53 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				update(skipLens);
 			});
 		}
+		const flushMount = (onMounted) => {
+			if (mountRaf) {
+				cancelAnimationFrame(mountRaf);
+				mountRaf = 0;
+			}
+			if (mountFollowupRaf) {
+				cancelAnimationFrame(mountFollowupRaf);
+				mountFollowupRaf = 0;
+			}
+			const finishMount = () => {
+				wasConnected = true;
+				onMounted?.();
+				if (resizeObs && !resizeObserving) {
+					resizeObserving = true;
+					resizeObs.observe(shell);
+				}
+				update(false);
+				mountFollowupRaf = requestAnimationFrame(() => {
+					mountFollowupRaf = 0;
+					if (!shell.isConnected) return;
+					onMounted?.();
+					update(false);
+				});
+			};
+			if (shell.isConnected) {
+				finishMount();
+				return;
+			}
+			let attempts = 0;
+			const waitForMount = () => {
+				mountRaf = 0;
+				if (shell.isConnected) {
+					finishMount();
+					return;
+				}
+				if (++attempts >= 60) return;
+				mountRaf = requestAnimationFrame(waitForMount);
+			};
+			mountRaf = requestAnimationFrame(waitForMount);
+		};
 		update(true);
 		return {
 			box: shell,
 			update,
 			scheduleUpdate,
 			cleanup,
-			flushMount: () => requestAnimationFrame(() => shell.isConnected && update(false)),
+			flushMount,
 		};
 	}
 
@@ -5772,22 +5916,33 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			notifyUser("modal-missing", "Settings window is unavailable on this Spicetify version.", true, 6000, true);
 			return;
 		}
+		activeSettingsTeardown?.();
 		const { box, scheduleUpdate, cleanup, flushMount } = settingsContent();
+		let hasMounted = false;
+		let tornDown = false;
 		const teardown = () => {
+			if (tornDown) return;
+			tornDown = true;
 			cleanup();
+			if (activeSettingsTeardown === teardown) activeSettingsTeardown = null;
 			refreshSettingsMenu = () => {};
 		};
+		activeSettingsTeardown = teardown;
 		refreshSettingsMenu = () => {
-			if (!box.isConnected) {
+			if (tornDown) return;
+			if (hasMounted && !box.isConnected) {
 				teardown();
 				return;
 			}
+			if (!box.isConnected) return;
 			scheduleUpdate(false);
 		};
 		Spicetify.PopupModal.display({ title: "GlassCanvas", content: box, isLarge: true });
-		tagSettingsModal(box, teardown);
-		requestAnimationFrame(() => box.isConnected && tagSettingsModal(box, teardown));
-		flushMount();
+		flushMount(() => {
+			if (tornDown) return;
+			hasMounted = true;
+			tagSettingsModal(box, teardown);
+		});
 	}
 
 	// The settings button joins the custom apps' links (ivLyrics, Marketplace…) at the end of their capsule. Spicetify
@@ -6735,6 +6890,9 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				video._lmLastResumeAt = now;
 				video.play().catch(() => {});
 			});
+			video.addEventListener("playing", () => {
+				if (video === canvasState.videos[canvasState.slot]) safe(() => windowControlsState.sample?.());
+			});
 			wrap.append(video);
 			return video;
 		});
@@ -6755,6 +6913,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				video.pause();
 				video.classList.remove("is-visible");
 				video.removeAttribute("src");
+				video.removeAttribute("crossorigin");
 				video.load();
 			} catch {}
 		}
@@ -7259,6 +7418,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		const visible = isCanvasBackdropVisible();
 		host.classList.toggle("lm-canvas-active", visible);
 		host.classList.toggle("lm-canvas-spicy-hidden", canvasState.spicyOpen || canvasState.sidebarPaused);
+		safe(() => windowControlsState.sample?.());
 		const play = shouldPlayCanvasVideo();
 		const activeVideo = canvasState.videos[canvasState.slot];
 		const inactiveVideo = canvasState.videos[1 - canvasState.slot];
@@ -7737,7 +7897,19 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 				resolve();
 			};
 			const stale = () => req !== canvasState.request || canvasState.destroyed || !!signal?.aborted;
+			let triedCors = true;
 			const onVideoError = () => {
+				if (triedCors && video.crossOrigin === "anonymous") {
+					triedCors = false;
+					try {
+						video.removeAttribute("crossorigin");
+						video.addEventListener("error", onVideoError, { once: true });
+						video.src = url;
+						video.load();
+						video.play().catch(() => {});
+						return;
+					} catch {}
+				}
 				const code = video.error?.code || 0;
 				fail(new Error(`Motion artwork video error (code ${code || "unknown"})`), code);
 			};
@@ -7752,6 +7924,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 			video.addEventListener("playing", onReady, { once: true });
 			signal?.addEventListener("abort", onSignalAbort, { once: true });
 
+			video.crossOrigin = "anonymous";
 			video.src = url;
 			video.play().catch(() => {});
 		});
@@ -9003,6 +9176,996 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		return report;
 	}
 
+	const WINDOW_STATE_SERVICE = "spotify.desktop.window_state_esperanto.proto.DesktopWindowState";
+	const UPDATE_UI_SERVICE = "spotify.desktop.update_ui_esperanto.proto.DesktopUpdateUi";
+	const WINDOW_STATE = { UNSPECIFIED: 0, NORMAL: 1, MAXIMIZED: 2, MINIMIZED: 3, HIDDEN: 4 };
+	const windowControlsState = {
+		active: false,
+		initialized: false,
+		activating: false,
+		prebootHidden: false,
+		reason: "pending",
+		mountedIn: null,
+		windowState: 0,
+		tone: null,
+		tones: [null, null, null],
+		luminance: null,
+		luminances: [null, null, null],
+		source: null,
+		tainted: false,
+		lastZoom: null,
+		dragFlushPending: false,
+		el: null,
+		btns: [],
+		maxBtn: null,
+		sub: null,
+		transport: null,
+		origSetVis: null,
+		nativeApi: null,
+		sampleCanvas: null,
+		sampleCtx: null,
+		sampleRaf: 0,
+		sample: null,
+		coverImg: null,
+		coverUrl: null,
+		rootObserver: null,
+		appRootObserver: null,
+		backdropObserver: null,
+		observedAppRoot: null,
+		observedBackdrop: null,
+	};
+
+	function platformCheck() {
+		if (
+			root.classList.contains("spotify__os--is-macos") ||
+			root.classList.contains("spotify__os--is-linux") ||
+			root.classList.contains("spotify__container--is-web") ||
+			Spicetify.Platform?.operatingSystem === "macOS" ||
+			Spicetify.Platform?.operatingSystem === "Linux" ||
+			Spicetify.Platform?.container === "web"
+		) {
+			return "deny";
+		}
+		const ua = safe(() => navigator.userAgent) || "";
+		const isWin =
+			root.classList.contains("spotify__os--is-windows") ||
+			Spicetify.Platform?.operatingSystem === "Windows" ||
+			/\bWindows\b/i.test(ua);
+		const isDesktop =
+			root.classList.contains("spotify__container--is-desktop") ||
+			Spicetify.Platform?.container === "desktop" ||
+			typeof window.executeEsperantoCall === "function";
+		if (isWin && isDesktop) return "allow";
+		if (!isWin && ua && !/\bWindows\b/i.test(ua)) return "deny";
+		return "wait";
+	}
+
+	function resolveRegistryService(description) {
+		const registry = Spicetify.Platform?.Registry;
+		const map = registry?._map;
+		if (!map || typeof map.keys !== "function" || typeof registry?.resolve !== "function") return null;
+		for (const sym of map.keys()) {
+			if (sym?.description === description) {
+				try {
+					return registry.resolve(sym);
+				} catch {
+					return null;
+				}
+			}
+		}
+		return null;
+	}
+
+	function createDirectEsperantoTransport() {
+		if (typeof window.executeEsperantoCall !== "function") return null;
+		const encoder = new TextEncoder();
+		const encodeFrame = (service, method, payload) => {
+			const sBytes = encoder.encode(service);
+			const mBytes = encoder.encode(method);
+			const pBytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload || 0);
+			const buf = new Uint8Array(4 + sBytes.byteLength + 4 + mBytes.byteLength + 4 + pBytes.byteLength);
+			const view = new DataView(buf.buffer, buf.byteOffset);
+			let offset = 0;
+			for (const part of [sBytes, mBytes, pBytes]) {
+				view.setInt32(offset, part.byteLength, false);
+				buf.set(part, offset + 4);
+				offset += 4 + part.byteLength;
+			}
+			return buf.buffer;
+		};
+		const send = ({ service, method, payload }, persistent, onSuccess, onFailure) => {
+			const token = window.executeEsperantoCall({
+				request: encodeFrame(service, method, payload),
+				persistent,
+				onSuccess: (buf) => {
+					if (buf instanceof ArrayBuffer) onSuccess(new Uint8Array(buf));
+					else if (ArrayBuffer.isView(buf)) onSuccess(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+					else onFailure(new Error(`${service}.${method} invalid payload`));
+				},
+				onFailure: (code, msg) => onFailure(new Error(`${service}.${method} failed (${code}): ${msg}`)),
+			});
+			return {
+				cancel: () => {
+					if (typeof window.cancelEsperantoCall === "function") window.cancelEsperantoCall(token);
+				},
+			};
+		};
+		return {
+			callSingle: (req) => new Promise((resolve, reject) => send(req, false, resolve, reject)),
+			callStream: (req, onData) => send(req, true, onData, () => {}),
+		};
+	}
+
+	function sendDirectButtonsVisibility(show) {
+		const t = createDirectEsperantoTransport();
+		if (!t) return null;
+		// Proto3 SetButtonsVisibilityRequest: field 1 (bool showButtons) omitted when false -> empty bytes; [8, 1] when true.
+		const payload = show ? new Uint8Array([8, 1]) : new Uint8Array(0);
+		return t.callSingle({ service: UPDATE_UI_SERVICE, method: "SetButtonsVisibility", payload });
+	}
+
+	function rollbackPrebootWindowControls() {
+		if (root.dataset) delete root.dataset.lmWcPreboot;
+		if (!windowControlsState.prebootHidden) return;
+		windowControlsState.prebootHidden = false;
+		if (typeof windowControlsState.origSetVis === "function") {
+			try {
+				Promise.resolve(windowControlsState.origSetVis(true)).catch(() => {});
+				return;
+			} catch {}
+		}
+		const nativeApi = Spicetify?.Platform?.NativeAPI || resolveRegistryService("NativeAPI");
+		if (typeof nativeApi?.setWindowButtonsVisibility === "function") {
+			try {
+				Promise.resolve(nativeApi.setWindowButtonsVisibility(true)).catch(() => {});
+				return;
+			} catch {}
+		}
+		safe(() => sendDirectButtonsVisibility(true)?.catch?.(() => {}));
+	}
+
+	// Runs synchronously at t=0ms before Spotify boots UI/NotifyViewLoaded, performs a single loop-guarded reload once per
+	// cold Windows Desktop launch so CEF releases the top-right native mouse-move hit-test region immediately on first open.
+	function prebootWindowControls() {
+		if (
+			root.classList.contains("spotify__os--is-macos") ||
+			root.classList.contains("spotify__os--is-linux") ||
+			root.classList.contains("spotify__container--is-web")
+		) {
+			return false;
+		}
+		if (typeof window.executeEsperantoCall !== "function") return false;
+		const ua = safe(() => navigator.userAgent) || "";
+		if (!/\bWindows\b/i.test(ua)) return false;
+		if (root.dataset) root.dataset.lmWcPreboot = "1";
+		windowControlsState.prebootHidden = true;
+		const req = sendDirectButtonsVisibility(false);
+		req?.then?.(() => {
+			try {
+				if (sessionStorage.getItem("lm-wc-cold-boot") === "1") return;
+				const now = Date.now();
+				const lastAt = Number(localStorage.getItem("lm-wc-last-reload") || 0);
+				if (Number.isFinite(lastAt) && now - lastAt < 10000) {
+					sessionStorage.setItem("lm-wc-cold-boot", "1");
+					return;
+				}
+				sessionStorage.setItem("lm-wc-cold-boot", "1");
+				localStorage.setItem("lm-wc-last-reload", String(now));
+				window.location?.reload?.();
+			} catch {}
+		}).catch?.(() => {});
+		return true;
+	}
+
+	function encodeWindowStateReq(state) {
+		return new Uint8Array(state ? [8, state] : []);
+	}
+
+	function decodeWindowStateRes(bytes) {
+		const buf = bytes instanceof Uint8Array
+			? bytes
+			: ArrayBuffer.isView(bytes)
+				? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+				: bytes instanceof ArrayBuffer
+					? new Uint8Array(bytes)
+					: null;
+		if (!buf || !buf.length) return 0;
+		let pos = 0;
+		while (pos < buf.length) {
+			let tag = 0;
+			let shift = 0;
+			while (pos < buf.length) {
+				const b = buf[pos++];
+				tag |= (b & 0x7f) << shift;
+				if (!(b & 0x80)) break;
+				shift += 7;
+			}
+			const field = tag >>> 3;
+			const wire = tag & 7;
+			if (wire === 0) {
+				let val = 0;
+				shift = 0;
+				while (pos < buf.length) {
+					const b = buf[pos++];
+					val |= (b & 0x7f) << shift;
+					if (!(b & 0x80)) break;
+					shift += 7;
+				}
+				if (field === 1) return val;
+			} else if (wire === 2) {
+				let len = 0;
+				shift = 0;
+				while (pos < buf.length) {
+					const b = buf[pos++];
+					len |= (b & 0x7f) << shift;
+					if (!(b & 0x80)) break;
+					shift += 7;
+				}
+				pos += len;
+			} else if (wire === 5) {
+				pos += 4;
+			} else if (wire === 1) {
+				pos += 8;
+			} else {
+				break;
+			}
+		}
+		return 0;
+	}
+
+	function buildWindowControlSvg(buildContent) {
+		const SVG_NS = "http://www.w3.org/2000/svg";
+		const make = (tag, attrs) => {
+			const node = typeof document.createElementNS === "function"
+				? document.createElementNS(SVG_NS, tag)
+				: document.createElement(tag);
+			if (attrs) {
+				for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+			}
+			return node;
+		};
+		const svg = make("svg", { viewBox: "0 0 12 12", width: "12", height: "12", "aria-hidden": "true" });
+		buildContent(svg, make);
+		return svg;
+	}
+
+	function initWindowControls(attempt = 0) {
+		if (windowControlsState.initialized || windowControlsState.activating) return;
+		const plat = platformCheck();
+		if (plat === "deny") {
+			windowControlsState.reason = "non-windows-or-web";
+			safe(rollbackPrebootWindowControls);
+			return;
+		}
+		const nativeApi = Spicetify.Platform?.NativeAPI || resolveRegistryService("NativeAPI");
+		const regTransport = resolveRegistryService("EsperantoTransport");
+		const transport = typeof regTransport?.callSingle === "function"
+			? regTransport
+			: createDirectEsperantoTransport();
+		const apisReady = plat === "allow" &&
+			typeof nativeApi?.setWindowButtonsVisibility === "function" &&
+			typeof transport?.callSingle === "function";
+		const navRight = apisReady ? document.querySelector(".main-globalNav-contentRight") : null;
+		if (!apisReady || !navRight) {
+			if (attempt < 60) {
+				windowControlsState.reason = apisReady ? "waiting-nav" : "waiting-api";
+				setTimeout(() => safe(() => initWindowControls(attempt + 1)), 250);
+			} else {
+				windowControlsState.reason = plat === "wait"
+					? "non-windows-or-web"
+					: apisReady
+						? "nav-unavailable"
+						: "api-unavailable";
+				safe(rollbackPrebootWindowControls);
+			}
+			return;
+		}
+
+		windowControlsState.activating = true;
+		windowControlsState.nativeApi = nativeApi;
+		windowControlsState.transport = transport;
+		const callWindowState = (method, payload = new Uint8Array(0)) =>
+			transport.callSingle({ service: WINDOW_STATE_SERVICE, method, payload });
+
+		const syncMaxButton = (stateCode) => {
+			if (stateCode) windowControlsState.windowState = stateCode;
+			const maxBtn = windowControlsState.maxBtn;
+			if (!maxBtn) return;
+			const isMax = windowControlsState.windowState === WINDOW_STATE.MAXIMIZED;
+			if (isMax) maxBtn.dataset.maximized = "1";
+			else delete maxBtn.dataset.maximized;
+			const label = isMax ? "Restore" : "Maximize";
+			maxBtn.setAttribute("aria-label", label);
+			maxBtn.setAttribute("title", label);
+		};
+
+		// Toggles -webkit-app-region across a frame boundary so CEF recalculates non-client draggable hit-test regions on cold launch.
+		const invalidateDragRegions = () => {
+			if (windowControlsState.dragFlushPending) return;
+			const dragEl = document.querySelector?.(".body-drag-top");
+			if (!dragEl?.style) return;
+			windowControlsState.dragFlushPending = true;
+			dragEl.style.setProperty("-webkit-app-region", "none", "important");
+			void dragEl.offsetHeight;
+			const restore = () => {
+				windowControlsState.dragFlushPending = false;
+				dragEl.style.removeProperty?.("-webkit-app-region");
+				void dragEl.offsetHeight;
+			};
+			if (typeof requestAnimationFrame === "function") {
+				requestAnimationFrame(restore);
+			} else {
+				setTimeout(restore, 16);
+			}
+		};
+
+		const syncWindowControlsZoom = () => {
+			const appRoot = document.querySelector(".Root");
+			let zoom = "";
+			if (appRoot) {
+				zoom = appRoot.style?.getPropertyValue?.("--zoom-level")?.trim() || "";
+				if (!zoom && typeof getComputedStyle === "function") {
+					zoom = getComputedStyle(appRoot).getPropertyValue("--zoom-level").trim();
+				}
+			}
+			const parsed = parseFloat(zoom);
+			const nextZoom = Number.isFinite(parsed) && parsed > 0 ? String(parsed) : "100";
+			if (windowControlsState.lastZoom === nextZoom) return;
+			windowControlsState.lastZoom = nextZoom;
+			root.style?.setProperty?.("--lm-zoom-level", nextZoom);
+			invalidateDragRegions();
+		};
+
+		const getSampleCtx = () => {
+			if (windowControlsState.sampleCtx) return windowControlsState.sampleCtx;
+			if (typeof document.createElement !== "function") return null;
+			const c = document.createElement("canvas");
+			c.width = 18;
+			c.height = 6;
+			windowControlsState.sampleCanvas = c;
+			windowControlsState.sampleCtx =
+				safe(() => c.getContext?.("2d", { willReadFrequently: true })) ||
+				safe(() => c.getContext?.("2d")) ||
+				null;
+			return windowControlsState.sampleCtx;
+		};
+
+		const clamp01 = (v) => Math.max(0, Math.min(1, v));
+		const blendOver = (rgb, ov, a) => {
+			const k = clamp01(a);
+			return [
+				rgb[0] * (1 - k) + ov[0] * k,
+				rgb[1] * (1 - k) + ov[1] * k,
+				rgb[2] * (1 - k) + ov[2] * k,
+			];
+		};
+		const applyBrightness = (rgb, b) => [clamp01(rgb[0] * b), clamp01(rgb[1] * b), clamp01(rgb[2] * b)];
+		const applyContrast = (rgb, c) => [
+			clamp01((rgb[0] - 0.5) * c + 0.5),
+			clamp01((rgb[1] - 0.5) * c + 0.5),
+			clamp01((rgb[2] - 0.5) * c + 0.5),
+		];
+
+		const drawCoverRegion = (ctx, src, sw, sh, vw, vh, rx, ry, rw, rh, scaleFactor = 1) => {
+			if (!(sw > 0 && sh > 0 && vw > 0 && vh > 0 && rw > 0 && rh > 0)) return false;
+			const coverScale = Math.max(vw / sw, vh / sh) * scaleFactor;
+			if (!(coverScale > 0)) return false;
+			const drawW = sw * coverScale;
+			const drawH = sh * coverScale;
+			const offX = (vw - drawW) / 2;
+			const offY = (vh - drawH) / 2;
+			const sx = Math.max(0, Math.min(sw - 1, (rx - offX) / coverScale));
+			const sy = Math.max(0, Math.min(sh - 1, (ry - offY) / coverScale));
+			const sW = Math.max(1, Math.min(sw - sx, rw / coverScale));
+			const sH = Math.max(1, Math.min(sh - sy, rh / coverScale));
+			try {
+				ctx.clearRect?.(0, 0, 18, 6);
+				ctx.drawImage(src, sx, sy, sW, sH, 0, 0, 18, 6);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+
+		const readZoneRgbs = (ctx) => {
+			try {
+				const imgData = ctx.getImageData(0, 0, 18, 6);
+				const d = imgData?.data;
+				if (!d || !d.length) return null;
+				const sums = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+				const counts = [0, 0, 0];
+				const totalPixels = d.length / 4;
+				const cols = totalPixels === 108 ? 18 : Math.max(3, Math.floor(totalPixels / 6));
+				for (let p = 0; p < totalPixels; p++) {
+					const x = p % cols;
+					const zone = Math.min(2, Math.floor((x * 3) / cols));
+					const o = p * 4;
+					const base = zone * 3;
+					sums[base] += d[o];
+					sums[base + 1] += d[o + 1];
+					sums[base + 2] += d[o + 2];
+					counts[zone]++;
+				}
+				windowControlsState.tainted = false;
+				return [0, 1, 2].map((z) => {
+					const inv = 1 / ((counts[z] || 1) * 255);
+					const base = z * 3;
+					return [sums[base] * inv, sums[base + 1] * inv, sums[base + 2] * inv];
+				});
+			} catch {
+				windowControlsState.sampleCanvas = null;
+				windowControlsState.sampleCtx = null;
+				windowControlsState.tainted = true;
+				return null;
+			}
+		};
+
+		const ensureCoverSampleImage = (url) => {
+			if (!url) {
+				windowControlsState.coverUrl = null;
+				windowControlsState.coverImg = null;
+				return null;
+			}
+			if (windowControlsState.coverUrl === url) return windowControlsState.coverImg;
+			windowControlsState.coverUrl = url;
+			windowControlsState.coverImg = null;
+			if (typeof Image !== "function") return null;
+			const img = new Image();
+			img.crossOrigin = "anonymous";
+			img.onload = () => {
+				if (windowControlsState.coverUrl !== url) return;
+				windowControlsState.coverImg = img;
+				sampleWindowControlsTone();
+			};
+			img.onerror = () => {
+				if (windowControlsState.coverUrl === url) windowControlsState.coverImg = null;
+			};
+			img.src = url;
+			return null;
+		};
+
+		const computeSampledRgbs = (wrap) => {
+			const ctx = getSampleCtx();
+			if (!ctx) return null;
+			const backdropEl = document.getElementById("lm-backdrop");
+			if (!backdropEl) return null;
+			const vw = Math.max(1, window.innerWidth || root.clientWidth || 1280);
+			const vh = Math.max(1, window.innerHeight || root.clientHeight || 720);
+			const rawRect = safe(() => wrap?.getBoundingClientRect?.());
+			const rect = rawRect && rawRect.width > 0 && rawRect.height > 0
+				? rawRect
+				: { left: Math.max(0, vw - 135), top: 0, width: 135, height: 60 };
+			const rx = rect.left;
+			const ry = rect.top + Math.min(8, rect.height * 0.15);
+			const rw = rect.width;
+			const rh = Math.max(12, rect.height - (ry - rect.top));
+
+			const isLight = root.dataset.lmTheme === "light";
+			const isClear = root.dataset.lmPanels === "clear";
+			const solidSurfaces = typeof matchMedia === "function" && !!safe(() => matchMedia(SOLID_SURFACES_QUERY)?.matches);
+			const rootStyle = typeof getComputedStyle === "function" ? safe(() => getComputedStyle(root)) : null;
+
+			let rgbs = null;
+			let source = "fallback";
+
+			if (backdropEl.classList.contains("lm-canvas-active") && !backdropEl.classList.contains("lm-canvas-spicy-hidden")) {
+				const fpsCanvas = backdropEl.querySelector(".lm-backdrop-video-wrap.lm-video-fps-capped .lm-backdrop-video-fps");
+				const slotVideo = canvasState.videos?.[canvasState.slot];
+				const video = (slotVideo && slotVideo.readyState >= 2 && slotVideo.videoWidth > 0 ? slotVideo : null) ||
+					backdropEl.querySelector(".lm-backdrop-video.is-visible") ||
+					slotVideo;
+				const src = fpsCanvas && fpsCanvas.width > 0 && fpsCanvas.height > 0
+					? fpsCanvas
+					: (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 ? video : null);
+				const blurNumRaw = parseFloat(rootStyle?.getPropertyValue("--lm-canvas-blur-num"));
+				const overscanRaw = parseFloat(rootStyle?.getPropertyValue("--lm-canvas-overscan"));
+				const blurNum = Number.isFinite(blurNumRaw) ? blurNumRaw : 20;
+				const overscan = Number.isFinite(overscanRaw) ? overscanRaw : 0.002;
+				const isSharp = root.dataset.lmCanvasTier === "sharp";
+				if (src) {
+					const sw = src === fpsCanvas ? src.width : src.videoWidth;
+					const sh = src === fpsCanvas ? src.height : src.videoHeight;
+					const scaleFactor = isSharp ? 1 : 1 + blurNum * overscan;
+					if (drawCoverRegion(ctx, src, sw, sh, vw, vh, rx, ry, rw, rh, scaleFactor)) {
+						rgbs = readZoneRgbs(ctx);
+						if (rgbs) source = src === fpsCanvas ? "canvas-fps" : "canvas-video";
+					}
+				}
+				if (!rgbs && state.backdropUrl) {
+					const coverImg = ensureCoverSampleImage(state.backdropUrl);
+					if (coverImg && coverImg.complete && coverImg.naturalWidth > 0) {
+						const coverCtx = getSampleCtx();
+						if (coverCtx && drawCoverRegion(coverCtx, coverImg, coverImg.naturalWidth, coverImg.naturalHeight, vw, vh, rx, ry, rw, rh, 1.3)) {
+							rgbs = readZoneRgbs(coverCtx);
+							if (rgbs) source = "cover";
+						}
+					}
+				}
+				if (rgbs) {
+					const dimRaw = parseFloat(rootStyle?.getPropertyValue("--lm-canvas-dim"));
+					const canvasDim = Number.isFinite(dimRaw) ? clamp01(dimRaw) : 0.35;
+					rgbs = rgbs.map((rgb) => {
+						if (isLight && isClear && !solidSurfaces) {
+							return blendOver(applyBrightness(applyContrast(rgb, 0.45), 1.65), [1, 1, 1], canvasDim);
+						}
+						if (isLight) {
+							return blendOver(blendOver(rgb, [0, 0, 0], canvasDim), [1, 1, 1], 0.5);
+						}
+						return blendOver(rgb, [0, 0, 0], canvasDim);
+					});
+				}
+			} else if (backdropEl.classList.contains("lm-vivy-active")) {
+				const vivyCanvas = backdropEl.querySelector(".lm-backdrop-vivy-host canvas");
+				if (vivyCanvas && vivyCanvas.width > 0 && vivyCanvas.height > 0) {
+					try {
+						const cw = vivyCanvas.width;
+						const ch = vivyCanvas.height;
+						const sx = Math.max(0, Math.min(cw - 1, (rx / vw) * cw));
+						const sy = Math.max(0, Math.min(ch - 1, (ry / vh) * ch));
+						const sW = Math.max(1, Math.min(cw - sx, (rw / vw) * cw));
+						const sH = Math.max(1, Math.min(ch - sy, (rh / vh) * ch));
+						const coverImg = backdropEl.classList.contains("lm-vivy-transparent")
+							? ensureCoverSampleImage(state.backdropUrl)
+							: null;
+						if (coverImg && coverImg.complete && coverImg.naturalWidth > 0) {
+							drawCoverRegion(ctx, coverImg, coverImg.naturalWidth, coverImg.naturalHeight, vw, vh, rx, ry, rw, rh, 1.3);
+						} else {
+							ctx.fillStyle = isLight ? "rgb(242,242,247)" : "rgb(0,0,0)";
+							ctx.fillRect(0, 0, 18, 6);
+						}
+						ctx.drawImage(vivyCanvas, sx, sy, sW, sH, 0, 0, 18, 6);
+						rgbs = readZoneRgbs(ctx);
+						if (rgbs) {
+							source = "vivy";
+							const vDimRaw = parseFloat(rootStyle?.getPropertyValue("--lm-vivy-dim"));
+							const vivyDim = Number.isFinite(vDimRaw) ? clamp01(vDimRaw) : 0.35;
+							rgbs = rgbs.map((rgb) => {
+								let out = applyBrightness(rgb, 1 - vivyDim * 0.78);
+								if (isLight && !(isClear && !solidSurfaces)) {
+									out = blendOver(out, [1, 1, 1], 0.5);
+								}
+								return out;
+							});
+						}
+					} catch {
+						windowControlsState.sampleCanvas = null;
+						windowControlsState.sampleCtx = null;
+						rgbs = null;
+					}
+				}
+			} else if (backdropEl.classList.contains("lm-kawarp")) {
+				const kwCanvas = backdropEl.querySelector(".lm-backdrop-canvas");
+				if (kwCanvas && kwCanvas.width > 0 && kwCanvas.height > 0) {
+					try {
+						const cw = kwCanvas.width;
+						const ch = kwCanvas.height;
+						const sx = Math.max(0, Math.min(cw - 1, (rx / vw) * cw));
+						const sy = Math.max(0, Math.min(ch - 1, (ry / vh) * ch));
+						const sW = Math.max(1, Math.min(cw - sx, (rw / vw) * cw));
+						const sH = Math.max(1, Math.min(ch - sy, (rh / vh) * ch));
+						ctx.clearRect?.(0, 0, 18, 6);
+						ctx.drawImage(kwCanvas, sx, sy, sW, sH, 0, 0, 18, 6);
+						rgbs = readZoneRgbs(ctx);
+						if (rgbs) {
+							source = "kawarp";
+							rgbs = rgbs.map((rgb) => {
+								if (!isLight) {
+									return applyBrightness(rgb, isClear && !solidSurfaces ? 0.6 : 0.65);
+								}
+								if (isClear && !solidSurfaces) {
+									return applyBrightness(applyContrast(rgb, 0.4), 1.7);
+								}
+								return blendOver(rgb, [1, 1, 1], 0.5);
+							});
+						}
+					} catch {
+						windowControlsState.sampleCanvas = null;
+						windowControlsState.sampleCtx = null;
+						rgbs = null;
+					}
+				}
+			} else if (state.backdropUrl) {
+				const coverImg = ensureCoverSampleImage(state.backdropUrl);
+				if (coverImg && coverImg.complete && coverImg.naturalWidth > 0) {
+					if (drawCoverRegion(ctx, coverImg, coverImg.naturalWidth, coverImg.naturalHeight, vw, vh, rx, ry, rw, rh, 1.3)) {
+						rgbs = readZoneRgbs(ctx);
+						if (rgbs) {
+							source = "cover";
+							rgbs = rgbs.map((rgb) => {
+								if (!isLight) {
+									return isClear && !solidSurfaces ? applyBrightness(rgb, 0.6) : blendOver(rgb, [0, 0, 0], 0.45);
+								}
+								if (isClear && !solidSurfaces) {
+									return applyBrightness(applyContrast(rgb, 0.4), 1.7);
+								}
+								return blendOver(rgb, [1, 1, 1], 0.5);
+							});
+						}
+					}
+				}
+			}
+
+			windowControlsState.source = source;
+			if (!rgbs) return null;
+
+			if (document.querySelector('[data-lm-settings-overlay="1"]:not([data-lm-peek-hide="1"])')) {
+				const modalAlpha = isLight ? 0.16 : 0.3;
+				rgbs = rgbs.map((rgb) => blendOver(rgb, [0, 0, 0], modalAlpha));
+			}
+			return rgbs;
+		};
+
+		const sampleWindowControlsTone = () => {
+			const wrap = windowControlsState.el;
+			if (!wrap) return;
+			const btns = windowControlsState.btns;
+			const rgbs = safe(() => computeSampledRgbs(wrap));
+			if (!rgbs) {
+				const fallbackTone = root.dataset.lmTheme === "light" ? "light" : "dark";
+				windowControlsState.luminance = null;
+				windowControlsState.luminances = [null, null, null];
+				windowControlsState.source = "fallback";
+				for (let i = 0; i < 3; i++) {
+					if (windowControlsState.tones[i] !== fallbackTone || btns[i]?.dataset.lmTone !== fallbackTone) {
+						windowControlsState.tones[i] = fallbackTone;
+						if (btns[i]) btns[i].dataset.lmTone = fallbackTone;
+					}
+				}
+				if (windowControlsState.tone !== fallbackTone || wrap.dataset.lmTone !== fallbackTone) {
+					windowControlsState.tone = fallbackTone;
+					wrap.dataset.lmTone = fallbackTone;
+				}
+				syncSampleLoop();
+				return;
+			}
+			const lin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+			let lumSum = 0;
+			let lightCount = 0;
+			for (let i = 0; i < 3; i++) {
+				const rgb = rgbs[i];
+				const lum = 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+				lumSum += lum;
+				const prev = windowControlsState.tones[i];
+				const nextTone = prev === "dark"
+					? (lum >= 0.195 ? "light" : "dark")
+					: prev === "light"
+						? (lum <= 0.165 ? "dark" : "light")
+						: (lum >= 0.18 ? "light" : "dark");
+				if (nextTone === "light") lightCount++;
+				windowControlsState.luminances[i] = Math.round(lum * 1000) / 1000;
+				if (windowControlsState.tones[i] !== nextTone || btns[i]?.dataset.lmTone !== nextTone) {
+					windowControlsState.tones[i] = nextTone;
+					if (btns[i]) btns[i].dataset.lmTone = nextTone;
+				}
+			}
+			windowControlsState.luminance = Math.round((lumSum / 3) * 1000) / 1000;
+			const summaryTone = lightCount >= 2 ? "light" : "dark";
+			if (windowControlsState.tone !== summaryTone || wrap.dataset.lmTone !== summaryTone) {
+				windowControlsState.tone = summaryTone;
+				wrap.dataset.lmTone = summaryTone;
+			}
+			syncSampleLoop();
+		};
+
+		const isLiveBackdropMotion = () => {
+			const wrap = windowControlsState.el;
+			if (!wrap || document.hidden || wrap.dataset.lmFullscreen || wrap.dataset.lmAutoHidden) return false;
+			const backdropEl = document.getElementById("lm-backdrop");
+			if (!backdropEl) return false;
+			if (backdropEl.classList.contains("lm-canvas-active") && !backdropEl.classList.contains("lm-canvas-spicy-hidden")) {
+				const slotVideo = canvasState.videos?.[canvasState.slot];
+				const video = (slotVideo && slotVideo.readyState >= 2 ? slotVideo : null) || backdropEl.querySelector(".lm-backdrop-video.is-visible") || slotVideo;
+				return Boolean(video && !video.paused && video.readyState >= 2);
+			}
+			if (backdropEl.classList.contains("lm-vivy-active")) return true;
+			if (backdropEl.classList.contains("lm-kawarp")) return Boolean(state.kawarp?.isPlaying);
+			return false;
+		};
+
+		const syncSampleLoop = () => {
+			if (isLiveBackdropMotion()) {
+				if (!windowControlsState.sampleRaf) {
+					const tick = () => {
+						windowControlsState.sampleRaf = 0;
+						if (!isLiveBackdropMotion()) return;
+						safe(sampleWindowControlsTone);
+					};
+					windowControlsState.sampleRaf = typeof requestAnimationFrame === "function"
+						? requestAnimationFrame(tick)
+						: setTimeout(tick, 16);
+				}
+			} else if (windowControlsState.sampleRaf) {
+				if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(windowControlsState.sampleRaf);
+				else if (typeof clearTimeout === "function") clearTimeout(windowControlsState.sampleRaf);
+				windowControlsState.sampleRaf = 0;
+			}
+		};
+
+		windowControlsState.sample = sampleWindowControlsTone;
+
+		const clearHover = () => {
+			for (const b of windowControlsState.btns) b.classList?.remove("is-hovered");
+		};
+
+		const hideNative = () => {
+			if (document.fullscreenElement || !windowControlsState.origSetVis) return;
+			return windowControlsState.origSetVis(false);
+		};
+
+		const ensureObservers = () => {
+			if (typeof MutationObserver !== "function") return;
+			const appRoot = document.querySelector(".Root");
+			if (appRoot && windowControlsState.observedAppRoot !== appRoot) {
+				windowControlsState.appRootObserver?.disconnect();
+				const appRootObs = new MutationObserver(() => safe(syncWindowControlsZoom));
+				appRootObs.observe(appRoot, { attributes: true, attributeFilter: ["style"] });
+				windowControlsState.appRootObserver = appRootObs;
+				windowControlsState.observedAppRoot = appRoot;
+				syncWindowControlsZoom();
+			}
+			const backdropEl = document.getElementById("lm-backdrop");
+			if (backdropEl && windowControlsState.observedBackdrop !== backdropEl) {
+				windowControlsState.backdropObserver?.disconnect();
+				const bdObs = new MutationObserver(() => safe(sampleWindowControlsTone));
+				bdObs.observe(backdropEl, { attributes: true, attributeFilter: ["class"] });
+				windowControlsState.backdropObserver = bdObs;
+				windowControlsState.observedBackdrop = backdropEl;
+				safe(sampleWindowControlsTone);
+			}
+		};
+
+		const mountControls = () => {
+			const wrap = windowControlsState.el;
+			if (!wrap) return false;
+			const target = document.querySelector(".main-globalNav-contentRight");
+			let mountedNow = false;
+			if (target && wrap.parentElement !== target) {
+				target.appendChild(wrap);
+				windowControlsState.mountedIn = "globalNav";
+				mountedNow = true;
+			}
+			syncWindowControlsZoom();
+			ensureObservers();
+			if (mountedNow) invalidateDragRegions();
+			return mountedNow;
+		};
+
+		const patchControlMessageApi = () => {
+			const ctrlApi = Spicetify.Platform?.ControlMessageAPI || resolveRegistryService("ControlMessageAPI");
+			if (!ctrlApi) return;
+			if (typeof ctrlApi.setTitlebarHeight === "function" && !ctrlApi._lmOrigSetTitlebarHeight) {
+				const origSetHeight = ctrlApi.setTitlebarHeight.bind(ctrlApi);
+				ctrlApi._lmOrigSetTitlebarHeight = origSetHeight;
+				ctrlApi.setTitlebarHeight = async (h) => {
+					const res = await origSetHeight(h);
+					safe(hideNative);
+					safe(invalidateDragRegions);
+					return res;
+				};
+			}
+			if (typeof ctrlApi.notifyViewLoaded === "function" && !ctrlApi._lmOrigNotifyViewLoaded) {
+				const origNotify = ctrlApi.notifyViewLoaded.bind(ctrlApi);
+				ctrlApi._lmOrigNotifyViewLoaded = origNotify;
+				ctrlApi.notifyViewLoaded = async (uri) => {
+					const res = await origNotify(uri);
+					safe(mountControls);
+					safe(hideNative);
+					safe(invalidateDragRegions);
+					safe(sampleWindowControlsTone);
+					return res;
+				};
+			}
+		};
+
+		(async () => {
+			let initialState = 0;
+			try {
+				const res = await callWindowState("GetWindowState");
+				initialState = decodeWindowStateRes(res);
+			} catch {
+				windowControlsState.activating = false;
+				if (attempt < 60) {
+					windowControlsState.reason = "retrying-ipc";
+					setTimeout(() => safe(() => initWindowControls(attempt + 1)), 350);
+				} else {
+					windowControlsState.reason = "ipc-failed";
+					safe(rollbackPrebootWindowControls);
+				}
+				return;
+			}
+
+			const origSetVis = nativeApi._lmOrigSetWindowButtonsVisibility || nativeApi.setWindowButtonsVisibility.bind(nativeApi);
+			try {
+				await origSetVis(false);
+			} catch {
+				windowControlsState.activating = false;
+				if (attempt < 60) {
+					windowControlsState.reason = "retrying-ipc";
+					setTimeout(() => safe(() => initWindowControls(attempt + 1)), 350);
+				} else {
+					windowControlsState.reason = "ipc-failed";
+					safe(rollbackPrebootWindowControls);
+				}
+				return;
+			}
+
+			windowControlsState.origSetVis = origSetVis;
+			nativeApi._lmOrigSetWindowButtonsVisibility = origSetVis;
+			nativeApi.setWindowButtonsVisibility = async (show) => {
+				const wrap = windowControlsState.el;
+				if (wrap) {
+					if (show === false) wrap.dataset.lmAutoHidden = "1";
+					else delete wrap.dataset.lmAutoHidden;
+				}
+				return origSetVis(false);
+			};
+
+			document.getElementById("lm-window-controls")?.remove();
+			const wrap = document.createElement("div");
+			wrap.id = "lm-window-controls";
+			wrap.className = "lm-window-controls link-subtle";
+			wrap.setAttribute("role", "group");
+			wrap.setAttribute("aria-label", "Window controls");
+
+			const mkBtn = (cls, label, buildSvg, onClick) => {
+				const btn = document.createElement("button");
+				btn.type = "button";
+				btn.className = `lm-wc-btn ${cls}`;
+				btn.setAttribute("aria-label", label);
+				btn.setAttribute("title", label);
+				btn.appendChild(buildWindowControlSvg(buildSvg));
+				btn.addEventListener("pointerenter", () => btn.classList?.add("is-hovered"));
+				btn.addEventListener("pointerleave", () => btn.classList?.remove("is-hovered"));
+				btn.addEventListener("pointercancel", () => btn.classList?.remove("is-hovered"));
+				btn.addEventListener("click", (e) => {
+					e.stopPropagation();
+					onClick();
+				});
+				return btn;
+			};
+
+			const minBtn = mkBtn(
+				"lm-wc-min",
+				"Minimize",
+				(svg, make) => svg.appendChild(make("line", { x1: "1.5", y1: "6", x2: "10.5", y2: "6" })),
+				() => safe(() => callWindowState("SetWindowState", encodeWindowStateReq(WINDOW_STATE.MINIMIZED))),
+			);
+
+			const maxBtn = mkBtn(
+				"lm-wc-max",
+				"Maximize",
+				(svg, make) => {
+					const maxGroup = make("g", { class: "lm-wc-icon-max" });
+					maxGroup.appendChild(make("rect", { x: "2", y: "2", width: "8", height: "8", rx: "1.2" }));
+					const restoreGroup = make("g", { class: "lm-wc-icon-restore" });
+					restoreGroup.appendChild(make("path", { d: "M4 2.5h5.2a.8.8 0 0 1 .8.8V8.5M2 4.5h6.5v5.5H2z" }));
+					svg.appendChild(maxGroup);
+					svg.appendChild(restoreGroup);
+				},
+				async () => {
+					let cur = windowControlsState.windowState;
+					if (!cur) {
+						try {
+							cur = decodeWindowStateRes(await callWindowState("GetWindowState"));
+						} catch {}
+					}
+					const next = cur === WINDOW_STATE.MAXIMIZED ? WINDOW_STATE.NORMAL : WINDOW_STATE.MAXIMIZED;
+					syncMaxButton(next);
+					try {
+						await callWindowState("SetWindowState", encodeWindowStateReq(next));
+					} catch {}
+				},
+			);
+
+			const closeBtn = mkBtn(
+				"lm-wc-close",
+				"Close",
+				(svg, make) => svg.appendChild(make("path", { d: "M2 2L10 10M10 2L2 10" })),
+				() => safe(() => callWindowState("CloseWindow")),
+			);
+
+			wrap.appendChild(minBtn);
+			wrap.appendChild(maxBtn);
+			wrap.appendChild(closeBtn);
+
+			windowControlsState.el = wrap;
+			windowControlsState.btns = [minBtn, maxBtn, closeBtn];
+			windowControlsState.maxBtn = maxBtn;
+			syncMaxButton(initialState || WINDOW_STATE.NORMAL);
+			if (document.fullscreenElement) wrap.dataset.lmFullscreen = "1";
+
+			mountControls();
+			patchControlMessageApi();
+			setRootDataIfChanged("lmWindowControls", "1");
+			if (root.dataset) delete root.dataset.lmWcPreboot;
+			windowControlsState.prebootHidden = false;
+			safe(hideNative);
+			safe(invalidateDragRegions);
+			sampleWindowControlsTone();
+			windowControlsState.initialized = true;
+			windowControlsState.activating = false;
+			windowControlsState.active = true;
+			windowControlsState.reason = "active";
+
+			if (typeof MutationObserver === "function") {
+				windowControlsState.rootObserver?.disconnect();
+				const rootObs = new MutationObserver(() => safe(sampleWindowControlsTone));
+				rootObs.observe(root, { attributes: true, attributeFilter: ["data-lm-theme", "data-lm-panels", "data-lm-bg", "data-lm-canvas-tier"] });
+				windowControlsState.rootObserver = rootObs;
+			}
+
+			syncSampleLoop();
+
+			if (typeof transport.callStream === "function") {
+				try {
+					windowControlsState.sub = transport.callStream(
+						{ service: WINDOW_STATE_SERVICE, method: "SubscribeWindowState", payload: new Uint8Array(0) },
+						(bytes) => syncMaxButton(decodeWindowStateRes(bytes)),
+					);
+				} catch {}
+			}
+
+			document.addEventListener("fullscreenchange", () => {
+				if (!windowControlsState.el) return;
+				if (document.fullscreenElement) {
+					windowControlsState.el.dataset.lmFullscreen = "1";
+					clearHover();
+					syncSampleLoop();
+				} else {
+					delete windowControlsState.el.dataset.lmFullscreen;
+					safe(mountControls);
+					safe(hideNative);
+					safe(invalidateDragRegions);
+					safe(sampleWindowControlsTone);
+				}
+			});
+
+			document.addEventListener("visibilitychange", () => {
+				if (document.hidden) {
+					clearHover();
+					syncSampleLoop();
+				} else {
+					safe(mountControls);
+					safe(hideNative);
+					safe(invalidateDragRegions);
+					safe(sampleWindowControlsTone);
+				}
+			});
+
+			window.addEventListener?.("focus", () => {
+				safe(mountControls);
+				safe(hideNative);
+				safe(invalidateDragRegions);
+				safe(sampleWindowControlsTone);
+			});
+
+			window.addEventListener?.("blur", clearHover);
+
+			window.addEventListener?.("resize", () => {
+				safe(mountControls);
+				safe(syncWindowControlsZoom);
+				safe(invalidateDragRegions);
+				safe(sampleWindowControlsTone);
+			});
+
+			Spicetify.Player?.addEventListener?.("songchange", () => safe(sampleWindowControlsTone));
+			Spicetify.Player?.addEventListener?.("onplaypause", () => safe(sampleWindowControlsTone));
+			Spicetify.Platform?.History?.listen?.(() => {
+				safe(mountControls);
+				safe(sampleWindowControlsTone);
+			});
+
+			for (const ms of [400, 1500]) {
+				setTimeout(() => {
+					safe(mountControls);
+					safe(hideNative);
+					safe(invalidateDragRegions);
+					safe(sampleWindowControlsTone);
+				}, ms);
+			}
+		})();
+	}
+
 	function init() {
 		root.dataset.lmPerf = perfProfile();
 		readPerfSettingsStore();
@@ -9038,6 +10201,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		}
 		Spicetify.Player.addEventListener("songchange", () => safe(onSongChange));
 		watchPages(0);
+		safe(() => initWindowControls(0));
 		Object.assign(window.LiquidMusic, {
 			refresh: () => onSongChange(),
 			performance: (mode) => (mode ? PERF_MODES.some(([id]) => id === mode) && (setPerfProfile(mode), true) : { profile: perfProfile(), ...activePerfPrefs() }),
@@ -9072,6 +10236,7 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 					panels: panelsMode(),
 					canvasEnvError: canvasState.envError,
 					vivy: { loaded: vivyState.loaded, failed: vivyState.failed, reason: vivyState.reason, error: vivyState.error, sourceUrl: vivyState.sourceUrl },
+					windowControls: { active: windowControlsState.active, mountedIn: windowControlsState.mountedIn, state: windowControlsState.windowState, tone: windowControlsState.tone, tones: [...windowControlsState.tones], luminance: windowControlsState.luminance, luminances: [...windowControlsState.luminances], source: windowControlsState.source, tainted: windowControlsState.tainted, reason: windowControlsState.reason },
 				};
 				console.info("[GlassCanvas] diagnostics", report);
 				return report;
@@ -9105,6 +10270,8 @@ ${i}`:i),t.compileShader(r),!t.getShaderParameter(r,t.COMPILE_STATUS)){const s=t
 		if (currentItem() || attempt >= 40) return safe(onSongChange);
 		setTimeout(() => whenItemReady(attempt + 1), 250);
 	}
+
+	safe(prebootWindowControls);
 
 	(function waitForSpicetify(attempt) {
 		const ready = window.Spicetify?.Player?.addEventListener && Spicetify.Config && document.body;
